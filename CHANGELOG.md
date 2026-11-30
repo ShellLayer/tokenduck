@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.5.0 — 2026-11-30
+
+- Added per-provider connection checks with inline progress, retry feedback and the last successful read. First manual launches without previous quota readings open the account manager. Background startup stays silent.
+- The official Codex login checks its quota on completion. Kimi account switching and manual keys validate the candidate before saving. A failed GLM manual key reports the error for that connection.
+- Added Classic, Coast, Garden and Slate progress palettes and individual provider color pickers. Settings preview the inks against the taskbar background. Saved schemes follow light and dark themes and retain orange and red low-quota alerts.
+
 ## 0.4.2 — 2026-11-14
 
 - Removed the separate rounded shading from the default taskbar appearance. Provider labels, quota text and progress bars now appear directly over the taskbar; updated the illustration to match.

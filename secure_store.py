@@ -147,6 +147,25 @@ class CredentialStore:
         with self._exclusive():
             return self._load().get(key, default)
 
+    def connection_labels(self):
+        """Read account-manager labels in one transaction. Only display metadata leaves the store."""
+        with self._exclusive():
+            values = self._load()
+            kimi = "Kimi 桌面端"
+            if values.get("kimi_auth_mode") == "key" or (values.get("kimi_api_key") and
+                                                         values.get("kimi_auth_mode") != "web"):
+                kimi = "Kimi Code key"
+            elif values.get("kimi_account_id"):
+                tag = hashlib.sha256(str(values["kimi_account_id"]).encode()).hexdigest()[:6]
+                cred = values.get("kimi_web") or {}
+                own = isinstance(cred, dict) and str(cred.get("_来源", "")).startswith("独立会话")
+                kimi = ("独立会话" if own else "本机登录") + " · 账号 " + tag
+            manual = values.get("zcode_key")
+            zcode = "ZCode 桌面端"
+            if isinstance(manual, dict) and manual.get("key"):
+                zcode = "Z.ai 套餐 key" if manual.get("site") == "zai" else "BigModel 套餐 key"
+            return {"kimi": kimi, "zcode": zcode}
+
     def update(self, changes=None, remove=()):
         with self._exclusive():
             values = self._load()

@@ -3,6 +3,7 @@
 import base64
 import io
 import json
+import queue
 import tempfile
 import threading
 import time
@@ -238,6 +239,8 @@ def bare_bar():
     bar.last_success = {name: time.time() - 600 for name in ("codex", "kimi", "zcode")}
     bar.last_refresh = None
     bar.stop_event, bar.fetch_lock = threading.Event(), threading.Lock()
+    bar._account_window = None
+    bar._account_busy, bar._account_notices, bar._account_sources = {}, {}, {}
     bar.width, bar.chip = 190, None
     bar.font = bar.font_seg = bar.font_top = bar.font_cd = Font()
     bar.label_w, bar.seg_w, bar.bars_zone = 30, 70, 143
@@ -387,20 +390,24 @@ class DisplayTests(unittest.TestCase):
         self.assertIs(bar.kimi_data, replacement)
         self.assertIsNone(bar.kimi_error)
 
-    def test_rebind_does_not_discard_data_if_credential_delete_fails(self):
+    def test_failed_switch_preserves_live_quota_and_reports_failure_in_accounts(self):
         bar = bare_bar()
         old_data, old_success = bar.kimi_data, dict(bar.last_success)
-        completed = threading.Event()
-        bar.root.after = lambda *args: completed.set()
+        callbacks = queue.Queue()
+        bar._post_ui = callbacks.put
         with patch.object(app, "connect_kimi_account", side_effect=app.CredentialStoreError("denied")), \
              patch.object(bar, "_save_cache") as save, \
+             patch.object(bar, "_data_updated"), patch.object(app, "save_config") as config, \
              patch.object(app, "fetch_kimi_quota") as fetch:
-            bar.rebind_kimi()
-            self.assertTrue(completed.wait(2), "rebind worker did not finish")
+            bar.rebind_kimi(True)
+            callbacks.get(timeout=2)()
         self.assertIs(bar.kimi_data, old_data)
         self.assertEqual(bar.last_success, old_success)
-        self.assertIn("重新连接失败", bar.kimi_error)
-        save.assert_called_once()
+        self.assertIsNone(bar.kimi_error)
+        self.assertIn("已保留原绑定", bar._account_notices["kimi"])
+        self.assertNotIn("kimi", bar._account_busy)
+        config.assert_not_called()
+        save.assert_not_called()
         fetch.assert_not_called()
 
 

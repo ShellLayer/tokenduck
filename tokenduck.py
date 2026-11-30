@@ -35,15 +35,16 @@ from tkinter import messagebox, ttk
 import urllib.error
 import urllib.parse
 import urllib.request
-import webbrowser
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 
 from secure_store import CredentialStore, CredentialStoreError, protect_bytes, unprotect_bytes
 from subscription_menu import make_passive_window, native_menu_active, reset_caption, subscription_menu_rows
 from native_taskbar import TaskbarCanvas, request_open_settings
+from quota_colors import (PalettePicker, SCHEMES, blend as _blend, contrast_text_color as _contrast_text_color,
+                          quota_palette as _quota_palette, valid_custom)
 
-APP_VERSION = "0.4.2"
+APP_VERSION = "0.5.0"
 RESOURCE_DIR = os.path.dirname(os.path.abspath(__file__))
 APP_DIR = os.path.dirname(sys.executable) if getattr(sys, "frozen", False) else RESOURCE_DIR
 # 敏感数据（登录令牌）统一放 %APPDATA%，避免桌面目录被 OneDrive 等网盘同步上云
@@ -73,6 +74,8 @@ DEFAULT_CONFIG = {
     "font_size": 9,          # 上限；任务栏放不下三行时会自动缩小
     "data_font_size": 8,     # 常驻额度文字大小，按任务栏高度自动缩小
     "quota_display": "remaining",  # remaining=剩余，used=已用；统一百分比和进度条口径
+    "palette": "classic",
+    "custom_colors": [],
     "text_color": "",        # 留空 = 跟随系统主题自动
     "background": "",        # 留空 = 透明背景；可填 "#202020" 等变为纯色卡片
     "chip": False,           # 默认无底纹；旧圆角色块可由配置显式启用
@@ -198,6 +201,11 @@ def load_config():
         cfg["chip"] = DEFAULT_CONFIG["chip"]
     if cfg.get("quota_display") not in ("remaining", "used"):
         cfg["quota_display"] = DEFAULT_CONFIG["quota_display"]
+    if not valid_custom(cfg.get("custom_colors")):
+        cfg["custom_colors"] = []
+    scheme = cfg.get("palette")
+    if not isinstance(scheme, str) or not (scheme in SCHEMES or scheme == "custom" and cfg["custom_colors"]):
+        cfg["palette"] = "classic"
     cfg.pop("kimi_api_key", None)
     if not isinstance(cfg.get("allow_browser_import"), bool):
         cfg["allow_browser_import"] = False
@@ -229,13 +237,6 @@ def _urlopen(request, timeout=15):
         raise
 
 
-def _blend(c1, c2, t):
-    """颜色 c1 向 c2 混合 t(0~1)。"""
-    a = [int(c1[i:i + 2], 16) for i in (1, 3, 5)]
-    b = [int(c2[i:i + 2], 16) for i in (1, 3, 5)]
-    return "#%02x%02x%02x" % tuple(round(a[i] + (b[i] - a[i]) * t) for i in range(3))
-
-
 def _rr_points(x1, y1, x2, y2, r):
     """圆角矩形多边形顶点（配合 canvas smooth 使用）。"""
     return [x1 + r, y1, x2 - r, y1, x2, y1, x2, y1 + r,
@@ -255,22 +256,8 @@ def _system_uses_light_theme():
         return None
 
 
-def _contrast_text_color(bg):
-    r, g, b = (int(bg[i:i + 2], 16) for i in (1, 3, 5))
-    lum = 0.299 * r + 0.587 * g + 0.114 * b
-    return "#1b1b1b" if lum >= 128 else "#ffffff"
-
-
 def _theme_palette(bg, fg):
     return bg, fg, _blend(fg, bg, 0.55), _blend(fg, bg, 0.12)
-
-
-def _quota_palette(bg):
-    if _contrast_text_color(bg) != "#ffffff":
-        return {"providers": ("#24855b", "#2f6fc6", "#8355bd"),
-                "warning": "#9c640c", "critical": "#c9434e"}
-    return {"providers": ("#58bc83", "#6caaff", "#bd9aff"),
-            "warning": "#e5b366", "critical": "#ef8586"}
 
 
 def detect_theme_colors(exclude_rect=None):
@@ -342,15 +329,15 @@ def detect_theme_colors(exclude_rect=None):
 def fetch_usage(timeout=15):
     """读取 auth.json 并请求用量接口，返回响应 dict。失败抛 RuntimeError。"""
     if not os.path.exists(AUTH_PATH):
-        raise RuntimeError("未找到 ~/.codex/auth.json，请先运行 codex 登录")
+        raise RuntimeError("未找到 Codex 登录记录，请点击“官方登录”")
     try:
         with open(AUTH_PATH, "r", encoding="utf-8") as f:
             auth = json.load(f)
         tokens = auth["tokens"]
         access_token = tokens["access_token"]
         account_id = tokens["account_id"]
-    except (KeyError, json.JSONDecodeError):
-        raise RuntimeError("auth.json 格式异常，请重新运行 codex 登录")
+    except (KeyError, TypeError, json.JSONDecodeError):
+        raise RuntimeError("未找到可读取订阅的 ChatGPT 登录，请点击“官方登录”")
 
     req = urllib.request.Request(
         USAGE_URL,
@@ -368,7 +355,7 @@ def fetch_usage(timeout=15):
         return data
     except urllib.error.HTTPError as e:
         if e.code == 401:
-            raise RuntimeError("登录已过期 (401)，请在终端运行一次 codex")
+            raise RuntimeError("Codex 登录已过期，请点击“官方登录”重新验证")
         raise RuntimeError("HTTP %s" % e.code)
     except Exception as e:
         raise RuntimeError("网络错误：%s" % e)
@@ -827,8 +814,8 @@ def _bind_kimi_web(timeout=15, expected_user=None, *, replace_account=False,
         imported = import_kimi_web_from_browser(expected_user)
     if not imported or not imported.get("access_token"):
         message = ("未找到已绑定账号的有效登录；请在 Kimi 桌面端登录原账号，"
-                   "或通过“连接账户”主动切换账号" if expected_user else
-                   "请在 Kimi 桌面端登录一次，再选择“连接账户”；也可主动启用浏览器导入")
+                   "或在账户页点击“连接 / 切换”" if expected_user else
+                   "请在 Kimi 桌面端登录后点击“连接 / 切换”，也可主动勾选浏览器连接")
         raise KimiAuthError(message)
     cred = _kimi_web_bootstrap(imported["access_token"], timeout) or imported
     user = _jwt_user(cred["access_token"])
@@ -1161,8 +1148,11 @@ def fetch_zcode_quota(timeout=15):
                 "plan_name": plan_name, "until": until}
 
     # ---- 回退：官方 MCP 接口（解密凭证） ----
+    manual = ACCOUNT_STORE.get("zcode_key")
+    if isinstance(manual, dict) and manual.get("key"):
+        raise RuntimeError("未能读取已选套餐 key 的额度，请检查站点、网络或 key")
     if not os.path.exists(ZCODE_CRED_PATH):
-        raise RuntimeError("未找到 %s（请先登录 ZCode 桌面端）" % ZCODE_CRED_PATH)
+        raise RuntimeError("请先在 ZCode 桌面端登录，或添加套餐 key")
     try:
         with open(ZCODE_CRED_PATH, "r", encoding="utf-8") as f:
             cred = json.load(f)
@@ -1511,6 +1501,34 @@ def save_usage_cache(entries):
             pass
 
 
+_ACCOUNT_FIELDS = {"codex": ("data", "error"), "kimi": ("kimi_data", "kimi_error"),
+                   "zcode": ("zcode_data", "zcode_error")}
+_LOGIN_HINTS = {
+    "codex": "已有 ChatGPT 登录可直接验证。换号时点击“官方登录”。",
+    "kimi": "先在 Kimi 桌面端登录目标账号，再点击“连接 / 切换”。",
+    "zcode": "先在 ZCode 登录套餐账号，再点击“验证连接”，也可使用套餐 key。",
+}
+
+
+def desktop_login_link(provider):
+    """Only use named Start menu entries. The web fallback is labeled separately."""
+    appname = {"kimi": "Kimi", "zcode": "ZCode"}[provider]
+    for base in ("APPDATA", "PROGRAMDATA"):
+        root = os.environ.get(base)
+        if root:
+            programs = os.path.join(root, "Microsoft", "Windows", "Start Menu", "Programs")
+            for folder in ("", appname):
+                path = os.path.join(programs, folder, appname + ".lnk")
+                if os.path.isfile(path):
+                    return "打开 " + appname, path
+    return (("Kimi 官网", "https://www.kimi.com/") if provider == "kimi" else
+            ("获取 ZCode", "https://zcode.z.ai/"))
+
+
+def open_accounts_at_start(arguments, last_success):
+    return "--accounts" in arguments or ("--background" not in arguments and not last_success)
+
+
 class TokenDuck:
     def __init__(self, cfg, hidden=False):
         self.cfg = cfg
@@ -1541,7 +1559,9 @@ class TokenDuck:
         self._account_window = None
         self._settings_window = None
         self._account_status_vars = {}
-        self._codex_login_running = False
+        self._account_busy = {}
+        self._account_notices = {}
+        self._account_sources = {}
         icon = os.path.join(RESOURCE_DIR, "assets", "tokenduck.ico")
         if os.path.isfile(icon):
             self.root.iconbitmap(icon)
@@ -1591,9 +1611,9 @@ class TokenDuck:
                                             font=self.font_top, text="")
             self.row_items.append((label, main, timer))
         # 每窗口一个信息文字（%+倒计时，7pt 紧凑字）+ 对应矮条；后建的在 z 序上层
-        self.bar_colors = _quota_palette(self.bg)["providers"]
+        colors = self._provider_palette()["providers"]
         self.bars = []
-        for color in self.bar_colors:
+        for color in colors:
             segs = []
             for _ in range(2):
                 bg = self.canvas.create_rectangle(0, 0, 0, 0, outline="",
@@ -1654,49 +1674,29 @@ class TokenDuck:
 
     # ---------- 数据 ----------
 
-    def _fetch_codex(self):
-        try:
-            self.data = fetch_usage()
-            self.error = None
-            self.last_success["codex"] = time.time()
-        except RuntimeError as e:
-            self.error = str(e)
-            _dbg("codex 获取失败: %s" % e)
-        except Exception as e:
-            self.error = "未知错误：%s" % e
-            _dbg("codex 获取异常: %r" % e)
+    def _accept_quota(self, provider, data):
+        data_field, error_field = _ACCOUNT_FIELDS[provider]
+        setattr(self, data_field, data)
+        setattr(self, error_field, None)
+        self.last_success[provider] = time.time()
 
-    def _fetch_kimi(self):
+    def _fetch_provider(self, provider):
+        fetch = {"codex": fetch_usage, "kimi": fetch_kimi_quota, "zcode": fetch_zcode_quota}[provider]
         try:
-            self.kimi_data = fetch_kimi_quota()
-            self.kimi_error = None
-            self.last_success["kimi"] = time.time()
-        except RuntimeError as e:
-            self.kimi_error = str(e)
-            _dbg("kimi 获取失败: %s" % e)
-        except Exception as e:
-            self.kimi_error = "未知错误：%s" % e
-            _dbg("kimi 获取异常: %r" % e)
-
-    def _fetch_zcode(self):
-        try:
-            self.zcode_data = fetch_zcode_quota()
-            self.zcode_error = None
-            self.last_success["zcode"] = time.time()
-        except RuntimeError as e:
-            self.zcode_error = str(e)
-            _dbg("zcode 获取失败: %s" % e)
-        except Exception as e:
-            self.zcode_error = "未知错误：%s" % e
-            _dbg("zcode 获取异常: %r" % e)
+            self._accept_quota(provider, fetch())
+        except RuntimeError as exc:
+            setattr(self, _ACCOUNT_FIELDS[provider][1], str(exc))
+            _dbg("%s 获取失败: %s" % (provider, exc))
+        except Exception as exc:
+            setattr(self, _ACCOUNT_FIELDS[provider][1], "读取失败，请稍后重试（%s）" % type(exc).__name__)
+            _dbg("%s 获取异常: %s" % (provider, type(exc).__name__))
 
     def fetch_once(self):
         if not self.fetch_lock.acquire(blocking=False):
             return
         try:
             # 三家各自隔离错误、并行拉取（各自 15s 超时，串行最坏要 45s+）
-            threads = [threading.Thread(target=t, daemon=True) for t in
-                       (self._fetch_codex, self._fetch_kimi, self._fetch_zcode)]
+            threads = [threading.Thread(target=self._fetch_provider, args=(p,), daemon=True) for p in _ACCOUNT_FIELDS]
             for t in threads:
                 t.start()
             for t in threads:
@@ -1706,12 +1706,28 @@ class TokenDuck:
         finally:
             self.fetch_lock.release()
         try:
-            self._post_ui(self.render)
+            self._post_ui(self._data_updated)
         except RuntimeError:
             pass
 
     def refresh_now(self):
         threading.Thread(target=self.fetch_once, daemon=True).start()
+
+    def _forget_quota(self, provider):
+        setattr(self, _ACCOUNT_FIELDS[provider][0], None)
+        self.last_success.pop(provider, None)
+
+    def _check_one(self, provider, *, new_login=False):
+        with self.fetch_lock:
+            if new_login:
+                self._forget_quota(provider)
+            self._fetch_provider(provider)
+            self._save_cache()
+
+    def _data_updated(self):
+        self._update_account_status()
+        self._load_account_sources()
+        self.render()
 
     def _save_cache(self):
         save_usage_cache({name: {"data": data, "saved_at": self.last_success.get(name)}
@@ -1734,6 +1750,10 @@ class TokenDuck:
     def quota_display(self):
         mode = getattr(self, "cfg", {}).get("quota_display", "remaining")
         return "used" if mode == "used" else "remaining"
+
+    def _provider_palette(self):
+        cfg = getattr(self, "cfg", DEFAULT_CONFIG)
+        return _quota_palette(getattr(self, "bg", "#1c1c1c"), cfg.get("palette", "classic"), cfg.get("custom_colors", ()))
 
     def bar_rows(self):
         """返回 [(label, main, reached, err, rem, reset_at), ...] 三行。
@@ -1799,10 +1819,11 @@ class TokenDuck:
         mode = self.quota_display()
         kind = "已用" if mode == "used" else "剩余"
         sections = []
-        for provider, title, color, data, error in (
-                ("codex", "Codex", "#3ba55d", self.data, self.error),
-                ("kimi", "Kimi", "#4a8ee8", self.kimi_data, self.kimi_error),
-                ("zcode", "ZCode", "#9670dc", self.zcode_data, self.zcode_error)):
+        colors = self._provider_palette()["providers"]
+        for (provider, title, data, error), color in zip((
+                ("codex", "Codex", self.data, self.error),
+                ("kimi", "Kimi", self.kimi_data, self.kimi_error),
+                ("zcode", "ZCode", self.zcode_data, self.zcode_error)), colors):
             data = data or {}
             windows = _display_windows(provider, data)
             monthly = _num(data.get("used_ratio")) if provider == "kimi" else None
@@ -1931,7 +1952,6 @@ class TokenDuck:
         # 紧凑宽度：小边距+标签+3+条区+3
         self.width = 4 + label_w + 3 + bars_zone + 4
         self.anchor()
-        self._update_account_status()
 
     def _apply_font_size(self):
         """按任务栏高度/行数选字号：三行挤不下时自动缩小（只降不升）。"""
@@ -2010,6 +2030,7 @@ class TokenDuck:
             # 8pt 文字 linespace=16 已占满行；但实际字形（数字）只占约 11px，
             # 条贴行底、文字略上移，允许 3px 重叠（视觉上数字底和条顶贴合可接受）
             stack_ok = seg_ls - 3 + bar_h <= row_h
+            palette = self._provider_palette()
             for i, ((label_item, main_item, timer_item), segs, rems,
                     texts, cts) in enumerate(
                     zip(self.row_items, self.bars, self.seg_remains,
@@ -2078,7 +2099,7 @@ class TokenDuck:
                             fw = max(sx0 + 2, fw)
                         self.canvas.coords(fg_item, sx0, y_bar, fw, y_bar + bar_h)
                         self.canvas.itemconfig(fg_item, fill=(self.muted_color if stale
-                                                              else self._remain_color(rem, i)))
+                                                              else self._remain_color(rem, i, palette)))
                     else:
                         self.canvas.coords(bg_item, 0, 0, 0, 0)
                         self.canvas.coords(fg_item, 0, 0, 0, 0)
@@ -2090,8 +2111,8 @@ class TokenDuck:
             if isinstance(self.canvas, TaskbarCanvas) and not self.canvas.hwnd:
                 raise
 
-    def _remain_color(self, rem, provider=0):
-        palette = _quota_palette(getattr(self, "bg", "#1c1c1c"))
+    @staticmethod
+    def _remain_color(rem, provider, palette):
         if rem <= 10:
             return palette["critical"]
         if rem <= 25:
@@ -2196,203 +2217,306 @@ class TokenDuck:
         return os.path.exists(STARTUP_VBS)
 
     def show_account_settings(self):
-        """只管理连接；三家额度仍常驻任务栏，不依赖此窗口。"""
-        window = getattr(self, "_account_window", None)
+        window = self._account_window
         if window is not None and window.winfo_exists():
             window.lift()
             return
         window = self._account_window = tk.Toplevel(self.root)
+        window.withdraw()
         window.transient(self.root)
         window.title("TokenDuck · 账户与登录")
         window.resizable(False, False)
-        window.attributes("-topmost", True)
-        panel = ttk.Frame(window, padding=18)
+        panel = ttk.Frame(window, padding=(16, 12))
         panel.pack(fill="both", expand=True)
-        ttk.Label(panel, text="连接您的订阅账户", font=("Microsoft YaHei UI", 12, "bold")).pack(anchor="w")
-        ttk.Label(panel, text="优先使用本机官方客户端登录。凭证仅在本机加密保存。",
-                  padding=(0, 6, 0, 12)).pack(anchor="w")
-        self._account_status_vars = {}
-        for name, title in (("codex", "Codex / ChatGPT"), ("kimi", "Kimi"), ("zcode", "ZCode / GLM Coding Plan")):
-            box = ttk.LabelFrame(panel, text=title, padding=10)
-            box.pack(fill="x", pady=5)
-            var = self._account_status_vars[name] = tk.StringVar()
-            ttk.Label(box, textvariable=var, wraplength=470).pack(anchor="w")
-            buttons = ttk.Frame(box)
-            buttons.pack(anchor="w", pady=(8, 0))
-            if name == "codex":
-                ttk.Button(buttons, text="检测本机登录", command=self.refresh_now).pack(side="left")
-                ttk.Button(buttons, text="官方登录", command=self.connect_codex).pack(side="left", padx=6)
-                ttk.Label(box, text="官方登录会更新本机 Codex 登录；请在官方浏览器页面完成验证。",
-                          wraplength=470).pack(anchor="w", pady=(6, 0))
-            elif name == "kimi":
-                ttk.Button(buttons, text="使用本机 Kimi 登录", command=lambda: self.rebind_kimi(False)).pack(side="left")
-                ttk.Button(buttons, text="从浏览器连接", command=lambda: self.rebind_kimi(True)).pack(side="left", padx=6)
-                ttk.Button(buttons, text="设置 Code key…", command=lambda: self.configure_key("kimi")).pack(side="left")
-                ttk.Label(box, text="重新连接会以您当前登录的账号替换本工具的绑定；不会修改 Kimi 客户端登录。",
-                          wraplength=470).pack(anchor="w", pady=(6, 0))
+        self._account_status_vars, self._account_badges, self._account_buttons = {}, {}, {}
+        allow_browser = self._browser_option = tk.BooleanVar(window, value=self.cfg["allow_browser_import"])
+
+        def browser_toggled():
+            if not allow_browser.get() and self.cfg["allow_browser_import"]:
+                try:
+                    self._save_browser_option(False)
+                except OSError:
+                    allow_browser.set(True)
+                    self._account_notices["kimi"] = "浏览器权限修改失败，请检查设置目录。"
+                    self._update_account_status()
+
+        body_font = tkfont.nametofont("TkDefaultFont")
+        detail_width = max(body_font.measure("0") * 56, body_font.measure("订阅") * 19)
+        for provider, title in (("codex", "Codex / ChatGPT"), ("kimi", "Kimi"), ("zcode", "GLM / ZCode")):
+            box = ttk.Frame(panel, padding=(0, 5))
+            box.pack(fill="x")
+            heading = ttk.Frame(box)
+            heading.pack(fill="x")
+            ttk.Label(heading, text=title, font=("Microsoft YaHei UI", 11, "bold")).pack(side="left")
+            badge = self._account_badges[provider] = tk.StringVar(window)
+            ttk.Label(heading, textvariable=badge).pack(side="right")
+            detail = self._account_status_vars[provider] = tk.StringVar(window)
+            area = ttk.Frame(box, width=detail_width, height=body_font.metrics("linespace") * 2 + 4)
+            area.pack(fill="x", pady=(2, 3))
+            area.pack_propagate(False)
+            ttk.Label(area, textvariable=detail, wraplength=detail_width, justify="left").pack(anchor="w")
+            row = ttk.Frame(box)
+            row.pack(anchor="w")
+            actions = [("验证连接", lambda p=provider: self.verify_account(p))]
+            if provider == "codex":
+                actions.append(("官方登录", self.connect_codex))
             else:
-                ttk.Button(buttons, text="检测本机登录", command=self.refresh_now).pack(side="left")
-                ttk.Button(buttons, text="设置套餐 key…", command=lambda: self.configure_key("zcode")).pack(side="left", padx=6)
-        bottom = ttk.Frame(panel)
-        bottom.pack(fill="x", pady=(12, 0))
-        ttk.Label(bottom, text="TokenDuck " + APP_VERSION).pack(side="left")
-        ttk.Button(bottom, text="完成", command=window.destroy).pack(side="right")
+                if provider == "kimi":
+                    actions.append(("连接 / 切换", lambda: self.rebind_kimi(allow_browser.get())))
+                label, target = desktop_login_link(provider)
+                actions.append((label, lambda p=provider, t=target: self._open_login_link(p, t)))
+                actions.append(("Code key…" if provider == "kimi" else "套餐 key…",
+                                lambda p=provider: self.configure_key(p)))
+            buttons = self._account_buttons[provider] = []
+            for label, command in actions:
+                button = ttk.Button(row, text=label, command=command)
+                button.pack(side="left", padx=(0, 5))
+                buttons.append(button)
+            if provider == "kimi":
+                option = ttk.Checkbutton(box, text="桌面端无可用登录时允许读取浏览器（连接成功后记住）",
+                                         variable=allow_browser, command=browser_toggled)
+                option.pack(anchor="w", pady=(4, 0))
+                buttons.append(option)
+            ttk.Separator(panel).pack(fill="x", pady=4)
+        footer = ttk.Frame(panel)
+        footer.pack(fill="x", pady=(4, 0))
+        ttk.Label(footer, text="请在官方客户端或网页完成身份验证。").pack(side="left")
+        ttk.Button(footer, text="完成", command=window.destroy).pack(side="right")
         self._update_account_status()
+        self._load_account_sources()
+        window.deiconify()
+
+    def _open_login_link(self, provider, target):
+        try:
+            os.startfile(target)
+        except OSError:
+            self._account_notices[provider] = "打开失败，请从开始菜单打开官方客户端后再验证。"
+            self._update_account_status()
+
+    def _load_account_sources(self):
+        window = self._account_window
+        if window is None or not window.winfo_exists():
+            return
+        # DPAPI can wait on another process. Keep this work off the Tk thread.
+        ticket = self._source_ticket = object()
+
+        def loaded(labels):
+            if self._source_ticket is ticket:
+                self._account_sources = labels
+                self._update_account_status()
+
+        def read():
+            try:
+                labels = ACCOUNT_STORE.connection_labels()
+            except (OSError, CredentialStoreError):
+                labels = dict.fromkeys(("kimi", "zcode"), "暂时无法读取加密凭证")
+            self._post_ui(lambda: loaded(labels))
+
+        threading.Thread(target=read, daemon=True).start()
 
     def _update_account_status(self):
         window = getattr(self, "_account_window", None)
         if window is None or not window.winfo_exists():
             return
-        messages = {"codex": "已发现本机 Codex 登录" if os.path.isfile(AUTH_PATH) else "尚未发现本机登录，请先完成官方登录",
-                    "zcode": "自动读取本机 ZCode 套餐；也可设置自己的套餐 key"}
-        try:
-            cred = _read_kimi_web_cred()
-            user = ACCOUNT_STORE.get("kimi_account_id")
-            if ACCOUNT_STORE.get("kimi_auth_mode") == "key":
-                messages["kimi"] = "已选择手动 Kimi Code key"
-            elif user:
-                tag = hashlib.sha256(str(user).encode("utf-8")).hexdigest()[:6]
-                messages["kimi"] = "已绑定账号 " + tag + (" · 独立会话" if _kimi_own_session(cred) else " · 本机登录")
+        for provider, (data_field, error_field) in _ACCOUNT_FIELDS.items():
+            error = getattr(self, error_field)
+            stamp = self.last_success.get(provider)
+            source = "官方 Codex 登录" if provider == "codex" else self._account_sources.get(provider, "")
+            verified = datetime.fromtimestamp(stamp).strftime("最近读取 %m-%d %H:%M:%S") if stamp else ""
+            busy = self._account_busy.get(provider)
+            notice = self._account_notices.get(provider)
+            if busy:
+                badge, detail = "进行中", busy
+            elif notice:
+                badge = "已连接" if stamp and not error and _display_windows(provider, getattr(self, data_field)) else "需处理"
+                detail = notice
+            elif error == "上次记录，等待刷新":
+                badge, detail = "待验证", " · ".join(filter(None, ("上次记录", verified)))
+            elif error:
+                badge, detail = "待重试", error + ("\n" + verified if verified else "")
+            elif stamp and not _display_windows(provider, getattr(self, data_field)):
+                badge, detail = "暂无额度", "服务已响应，当前未提供额度窗口。 " + verified
+            elif stamp:
+                badge, detail = "已连接", " · ".join(filter(None, (source, verified)))
             else:
-                messages["kimi"] = "尚未绑定，请在 Kimi 桌面端登录后连接"
-        except CredentialStoreError as e:
-            messages["kimi"] = str(e)
-        for name, error in (("codex", self.error), ("kimi", self.kimi_error), ("zcode", self.zcode_error)):
-            text = messages.get(name, "")
+                badge, detail = "待连接", _LOGIN_HINTS[provider]
+            self._account_badges[provider].set(badge)
+            self._account_status_vars[provider].set(detail)
+            for button in self._account_buttons[provider]:
+                button.state(["disabled"] if busy else ["!disabled"])
+
+    def _account_action(self, provider, progress, operation, done=None):
+        """One interactive operation per provider, including across dialog close/reopen."""
+        if provider in self._account_busy:
+            return
+        self._account_busy[provider] = progress
+        self._account_notices.pop(provider, None)
+        self._update_account_status()
+
+        def finish(error):
+            self._account_busy.pop(provider, None)
             if error:
-                text += "\n" + error
-            self._account_status_vars[name].set(text)
-
-    def configure_key(self, provider):
-        window = tk.Toplevel(self._account_window)
-        window.transient(self._account_window)
-        window.title("设置 " + ("Kimi Code" if provider == "kimi" else "GLM Coding Plan") + " key")
-        window.resizable(False, False)
-        window.attributes("-topmost", True)
-        panel = ttk.Frame(window, padding=16)
-        panel.pack(fill="both", expand=True)
-        ttk.Label(panel, text="可选：保存您已有的套餐 key", font=("Microsoft YaHei UI", 10, "bold")).pack(anchor="w")
-        ttk.Label(panel, text="使用 Windows 当前用户加密；不会在界面中回显已保存的 key。",
-                  wraplength=420).pack(anchor="w", pady=8)
-        site = tk.StringVar(value="智谱 BigModel")
-        if provider == "zcode":
-            ttk.Combobox(panel, textvariable=site, values=("智谱 BigModel", "Z.ai"), state="readonly").pack(fill="x", pady=(0, 8))
-        entry = ttk.Entry(panel, width=48, show="●")
-        entry.pack(fill="x")
-
-        def save(remove=False):
-            key = entry.get().strip()
-            if not remove and not key:
-                messagebox.showinfo("未填写 key", "请填写您已有的套餐 key。", parent=window)
-                return
-            entry.delete(0, "end")
-            field = "kimi_api_key" if provider == "kimi" else "zcode_key"
-            value = key if provider == "kimi" else {"key": key, "site": "zai" if site.get() == "Z.ai" else "bigmodel"}
-            for button in buttons.winfo_children():
-                button.configure(state="disabled")
-
-            def finish(error):
-                if not window.winfo_exists():
-                    return
-                if error:
-                    messagebox.showerror("未能保存", error, parent=window)
-                    for button in buttons.winfo_children():
-                        button.configure(state="normal")
-                else:
-                    window.destroy()
-                    if remove:
-                        self.refresh_now()
-                    else:
-                        self.render()
-
-            def work():
-                error = None
-                try:
-                    with self.fetch_lock:
-                        changes = {} if remove else {field: value}
-                        if not remove:
-                            if provider == "kimi":
-                                data = _fetch_kimi_by_api_key(key)
-                            else:
-                                root = "https://api.z.ai" if value["site"] == "zai" else "https://open.bigmodel.cn"
-                                wins, level, name, until = _fetch_zcode_monitor(credential=(key, root))
-                                if wins is None:
-                                    raise RuntimeError("无法读取此 key 的套餐额度，原连接已保留")
-                                data = {"windows": wins, "level": level, "plan_name": name, "until": until}
-                        if provider == "kimi":
-                            changes["kimi_auth_mode"] = "web" if remove else "key"
-                        ACCOUNT_STORE.update(changes, remove=(field,) if remove else ())
-                        if not remove:
-                            if provider == "kimi":
-                                self.kimi_data, self.kimi_error = data, None
-                            else:
-                                self.zcode_data, self.zcode_error = data, None
-                            self.last_success[provider] = time.time()
-                            self._save_cache()
-                except (RuntimeError, OSError) as e:
-                    error = str(e)
-                if not self.stop_event.is_set():
-                    self._post_ui(lambda: finish(error))
-            threading.Thread(target=work, daemon=True).start()
-
-        buttons = ttk.Frame(panel)
-        buttons.pack(fill="x", pady=(12, 0))
-        ttk.Button(buttons, text="移除手动 key", command=lambda: save(True)).pack(side="left")
-        ttk.Button(buttons, text="加密保存", command=save).pack(side="right")
-        entry.focus_set()
-
-    def connect_codex(self):
-        if self._codex_login_running:
-            return
-        official = os.path.join(os.environ.get("LOCALAPPDATA", ""), "Programs", "OpenAI", "Codex", "bin", "codex.exe")
-        command = official if os.path.isfile(official) else shutil.which("codex.exe")
-        if not command:
-            messagebox.showinfo("连接 Codex", "请先安装并登录官方 Codex 客户端，再检测本机登录。", parent=self._account_window)
-            webbrowser.open("https://chatgpt.com/codex")
-            return
-        self._codex_login_running = True
-        self._account_status_vars["codex"].set("请在官方浏览器页面完成登录…")
+                self._account_notices[provider] = error
+            if done:
+                done(error)
+            self._data_updated()
 
         def work():
             error = None
             try:
-                result = subprocess.run([command, "login"], stdout=subprocess.DEVNULL,
-                                        stderr=subprocess.DEVNULL, timeout=600,
-                                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-                if result.returncode:
-                    error = "官方登录尚未完成，请重试"
-            except (OSError, subprocess.TimeoutExpired):
-                error = "官方登录未完成或已超时，请重试"
-            self._codex_login_running = False
-            self.error = error
-            self.refresh_now()
-            if not self.stop_event.is_set():
-                self._post_ui(self._update_account_status)
+                operation()
+            except RuntimeError as exc:
+                error = str(exc)
+            except Exception as exc:
+                error = "操作未完成，请重试（%s）" % type(exc).__name__
+            self._post_ui(lambda: finish(error))
+
         threading.Thread(target=work, daemon=True).start()
 
+    def verify_account(self, provider):
+        self._account_action(provider, "正在读取这个平台的订阅额度…", lambda: self._check_one(provider))
+
+    def _save_browser_option(self, enabled):
+        settings = dict(self.cfg, allow_browser_import=enabled)
+        save_config(settings)
+        self.cfg.update(settings)
+
+    def configure_key(self, provider):
+        if provider in self._account_busy:
+            return
+        window = tk.Toplevel(self._account_window)
+        window.transient(self._account_window)
+        window.title("设置 " + ("Kimi Code" if provider == "kimi" else "GLM Coding Plan") + " key")
+        window.resizable(False, False)
+        panel = ttk.Frame(window, padding=16)
+        panel.pack(fill="both", expand=True)
+        ttk.Label(panel, text="套餐 key", font=("Microsoft YaHei UI", 11, "bold")).pack(anchor="w")
+        ttk.Label(panel, text="验证额度成功后，使用 Windows 当前用户加密保存。").pack(anchor="w", pady=(3, 8))
+        site = tk.StringVar(window, value="Z.ai" if self._account_sources.get(provider) == "Z.ai 套餐 key" else "智谱 BigModel")
+        controls = []
+        if provider == "zcode":
+            sites = ttk.Frame(panel)
+            sites.pack(anchor="w", pady=(0, 8))
+            for name in ("智谱 BigModel", "Z.ai"):
+                radio = ttk.Radiobutton(sites, text=name, value=name, variable=site)
+                radio.pack(side="left", padx=(0, 8))
+                controls.append(radio)
+        entry = ttk.Entry(panel, width=44, show="●")
+        entry.pack(fill="x")
+        status = tk.StringVar(window)
+        ttk.Label(panel, textvariable=status, wraplength=350).pack(anchor="w", pady=(4, 0))
+        buttons = ttk.Frame(panel)
+        buttons.pack(fill="x", pady=(8, 0))
+
+        def save(remove=False):
+            if provider in self._account_busy:
+                return
+            key = entry.get().strip()
+            if not remove and not key:
+                status.set("请填写已有套餐的 key。")
+                entry.focus_set()
+                return
+            selected_site = "zai" if site.get() == "Z.ai" else "bigmodel"
+            progress = "正在移除手动 key 并检查本机连接…" if remove else "正在验证套餐 key…"
+            entry.delete(0, "end")
+            for control in controls:
+                control.state(["disabled"])
+            status.set(progress)
+
+            def finish(error):
+                if window.winfo_exists():
+                    if error:
+                        status.set(error)
+                        for control in controls:
+                            control.state(["!disabled"])
+                        entry.focus_set()
+                    else:
+                        window.destroy()
+
+            self._account_action(provider, progress, lambda: self._change_key(provider, key, selected_site, remove), finish)
+
+        remove_button = ttk.Button(buttons, text="移除手动 key", command=lambda: save(True))
+        remove_button.pack(side="left")
+        submit = ttk.Button(buttons, text="验证并保存", command=save)
+        submit.pack(side="right")
+        controls.extend((entry, remove_button, submit))
+        entry.bind("<Return>", lambda _event: save())
+        window.grab_set()
+        entry.focus_set()
+
+    def _change_key(self, provider, key, site, remove):
+        field = "kimi_api_key" if provider == "kimi" else "zcode_key"
+        with self.fetch_lock:
+            if remove:
+                ACCOUNT_STORE.update({"kimi_auth_mode": "web"} if provider == "kimi" else {}, remove=(field,))
+                # An unsuccessful fallback must not display the removed account's quota.
+                self._forget_quota(provider)
+                self._fetch_provider(provider)
+            else:
+                if provider == "kimi":
+                    data = _fetch_kimi_by_api_key(key)
+                    changes = {field: key, "kimi_auth_mode": "key"}
+                else:
+                    root = "https://api.z.ai" if site == "zai" else "https://open.bigmodel.cn"
+                    wins, level, name, until = _fetch_zcode_monitor(credential=(key, root))
+                    if not wins:
+                        raise RuntimeError("未读到套餐额度，请检查站点和 key 后重试。")
+                    data = {"windows": wins, "level": level, "plan_name": name, "until": until}
+                    changes = {field: {"key": key, "site": site}}
+                ACCOUNT_STORE.update(changes)
+                self._accept_quota(provider, data)
+            self._save_cache()
+
+    def connect_codex(self):
+        if "codex" in self._account_busy:
+            return
+        official = os.path.join(os.environ.get("LOCALAPPDATA", ""), "Programs", "OpenAI", "Codex", "bin", "codex.exe")
+        command = official if os.path.isfile(official) else shutil.which("codex.exe")
+        if not command:
+            self._account_notices["codex"] = "未找到官方 Codex CLI。安装后可点“官方登录”，已有登录可直接验证。"
+            self._update_account_status()
+            if messagebox.askokcancel("安装 Codex CLI", "打开官方 Codex CLI 安装指南？", parent=self._account_window):
+                self._open_login_link("codex", "https://developers.openai.com/codex/cli/")
+            return
+
+        def login():
+            try:
+                result = subprocess.run([command, "login"], stdin=subprocess.DEVNULL,
+                                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=600,
+                                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            except subprocess.TimeoutExpired:
+                raise RuntimeError("官方登录已超时，请重新点击“官方登录”。")
+            except OSError:
+                raise RuntimeError("未能启动官方 Codex CLI，请检查安装后重试。")
+            if result.returncode:
+                raise RuntimeError("官方登录未完成。可以重新登录，或验证现有连接。")
+            self._check_one("codex", new_login=True)
+
+        self._account_action("codex", "请在官方浏览器页面完成登录。返回后会自动验证额度。", login)
+
     def rebind_kimi(self, allow_browser=None):
-        """用户主动换号；清除工具自己的绑定后重新导入。"""
-        def work():
-            # 等正在进行的刷新结束后再删除凭证，避免旧请求把旧账号重新写回。
+        def connect():
             with self.fetch_lock:
                 try:
-                    if allow_browser is not None:
-                        settings = dict(self.cfg, allow_browser_import=bool(allow_browser))
-                        save_config(settings)
-                        self.cfg.update(settings)
                     data = connect_kimi_account(allow_browser)
-                except (OSError, RuntimeError) as e:
-                    self.kimi_error = "重新连接失败，原绑定已保留：%s" % e
-                else:
-                    self.kimi_data = data
-                    self.kimi_error = None
-                    self.last_success["kimi"] = time.time()
-                    self.last_refresh = datetime.now()
+                except (RuntimeError, OSError) as exc:
+                    reason = str(exc) if isinstance(exc, RuntimeError) else "请检查网络后重试"
+                    raise RuntimeError("连接失败，已保留原绑定。" + reason) from exc
+                self._accept_quota("kimi", data)
                 self._save_cache()
-            if not self.stop_event.is_set():
-                self._post_ui(self.render)
-                self._post_ui(self._update_account_status)
-        threading.Thread(target=work, daemon=True).start()
+
+        def remember(error):
+            if error or allow_browser is None or self.cfg["allow_browser_import"] == allow_browser:
+                return
+            try:
+                self._save_browser_option(allow_browser)
+            except OSError:
+                self._account_notices["kimi"] = "账号已连接，浏览器选项保存失败，请检查设置目录。"
+            else:
+                if self._account_window is not None and self._account_window.winfo_exists():
+                    self._browser_option.set(allow_browser)
+
+        self._account_action("kimi", "正在验证目标账号的订阅额度…", connect, remember)
 
     def show_display_settings(self, hidden=False):
         window = getattr(self, "_settings_window", None)
@@ -2427,12 +2551,17 @@ class TokenDuck:
             button = ttk.Radiobutton(choices, text=label, variable=mode, value=value, style="Quota.Toolbutton")
             button.pack(side="left", padx=(0, 6))
             self._settings_mode_buttons[value] = button
-        ttk.Label(panel, text="百分比、进度条和可换算数值会同步应用于任务栏与右键详情。\n任务栏空间不足时会自动缩小文字。",
-                  wraplength=330).grid(row=5, column=0, columnspan=2, sticky="w", pady=10)
+        ttk.Label(panel, text="进度条配色").grid(row=5, column=0, sticky="w", pady=(12, 4))
+        picker = self._settings_palette = PalettePicker(panel, self.bg, self.cfg["palette"], self.cfg["custom_colors"])
+        picker.grid(row=6, column=0, columnspan=2, sticky="ew")
+        ttk.Label(panel, text="点击平台色块可单独选色。余量 ≤25% 显橙色，≤10% 显红色。").grid(
+            row=7, column=0, columnspan=2, sticky="w", pady=(7, 12))
 
         def apply():
             settings = dict(self.cfg)
             settings["quota_display"] = mode.get()
+            settings["palette"] = picker.scheme.get()
+            settings["custom_colors"] = list(picker.custom)
             try:
                 for key, _, lo, hi in fields:
                     n = int(values[key].get())
@@ -2448,11 +2577,14 @@ class TokenDuck:
                 messagebox.showerror("未能保存", "无法写入本机设置，请稍后重试。", parent=window)
                 return
             self.cfg.update(settings)
-            self.render()
             window.destroy()
+            self.render()
 
-        self._settings_save_button = ttk.Button(panel, text="保存并应用", command=apply)
-        self._settings_save_button.grid(row=6, column=1, sticky="e")
+        footer = ttk.Frame(panel)
+        footer.grid(row=8, column=0, columnspan=2, sticky="e")
+        ttk.Button(footer, text="取消", command=window.destroy).pack(side="left", padx=(0, 6))
+        self._settings_save_button = ttk.Button(footer, text="保存并应用", command=apply)
+        self._settings_save_button.pack(side="left")
         if not hidden:
             window.deiconify()
 
@@ -2740,6 +2872,10 @@ def self_check():
             report["quota_mode_buttons_work"] = used_selected and choices["remaining"].instate(["selected"])
             report["quota_mode_has_two_buttons"] = len(choices) == 2 and all(
                 isinstance(button, ttk.Radiobutton) for button in choices.values())
+            picker = bar._settings_palette
+            picker.choices["coast"].invoke()
+            report["palette_picker_available"] = (picker.scheme.get() == "coast" and len(picker.choices) == 5
+                                                  and len(picker.swatches) == 3)
             bar._settings_window.destroy()
         finally:
             bar.quit()
@@ -2808,7 +2944,7 @@ def main():
         write_autostart()  # 已启用自启时，升级为当前实际启动的 exe 或脚本路径。
     cfg = load_config()
     bar = TokenDuck(cfg)
-    if "--accounts" in sys.argv:
+    if open_accounts_at_start(sys.argv[1:], bar.last_success):
         bar.root.after(200, bar.show_account_settings)
     bar.run()
 

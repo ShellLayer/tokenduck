@@ -13,6 +13,60 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import tokenduck as app
+from quota_colors import colorchooser, quota_palette
+
+
+def check_key_dialog(bar, store):
+    """Exercise retry and closing/reopening while a candidate key is being checked."""
+    def widgets(parent):
+        for child in parent.winfo_children():
+            yield child
+            yield from widgets(child)
+
+    def wait_until(predicate):
+        deadline = time.monotonic() + 5
+        while not predicate():
+            assert time.monotonic() < deadline, "Account dialog did not reach the expected state"
+            bar.root.update()
+            time.sleep(.01)
+
+    release = threading.Event()
+
+    def validate(key):
+        if key == "first-fixture":
+            raise RuntimeError("测试 key 无效")
+        assert key == "second-fixture" and release.wait(5)
+        return {"windows": [{"tag": "w", "used_percent": 0}]}
+
+    with patch.object(app, "_fetch_kimi_by_api_key", side_effect=validate) as verify:
+        bar._save_browser_option(True)
+        bar.show_account_settings()
+        browser = next(w for w in widgets(bar._account_window) if isinstance(w, app.ttk.Checkbutton))
+        assert browser.instate(["selected"])
+        browser.invoke()
+        assert not app.load_config()["allow_browser_import"]
+        bar.configure_key("kimi")
+        account = bar._account_window
+        key_window = next(w for w in account.winfo_children() if isinstance(w, app.tk.Toplevel))
+        entry = next(w for w in widgets(key_window) if isinstance(w, app.ttk.Entry))
+        submit = next(w for w in widgets(key_window) if isinstance(w, app.ttk.Button) and w.cget("text") == "验证并保存")
+        assert entry.cget("show") and entry.get() == ""
+        entry.insert(0, "first-fixture")
+        submit.invoke()
+        wait_until(lambda: "kimi" not in bar._account_busy)
+        assert key_window.winfo_exists() and "测试 key 无效" in bar._account_status_vars["kimi"].get()
+        assert not store.get("kimi_api_key") and submit.instate(["!disabled"])
+        entry.insert(0, "second-fixture")
+        submit.invoke()
+        assert entry.get() == "" and submit.instate(["disabled"])
+        account.destroy()
+        bar.show_account_settings()
+        assert bar._account_badges["kimi"].get() == "进行中"
+        release.set()
+        wait_until(lambda: bar._account_badges["kimi"].get() == "已连接" and
+                   "Kimi Code key" in bar._account_status_vars["kimi"].get())
+        assert verify.call_count == 2 and store.get("kimi_api_key") == "second-fixture"
+        bar._account_window.destroy()
 
 
 def main():
@@ -25,10 +79,19 @@ def main():
     with tempfile.TemporaryDirectory() as directory, \
             patch.object(app, "DATA_DIR", directory), \
             patch.object(app, "CONFIG_PATH", str(Path(directory)/"config.json")), \
+            patch.object(app, "CACHE_PATH", str(Path(directory)/"usage_cache.json")), \
             patch.object(app, "AUTH_PATH", str(Path(directory)/"missing-auth.json")), \
-            patch.object(app, "_read_kimi_web_cred", return_value=None), \
-            patch.object(app, "ACCOUNT_STORE") as store:
-        store.get.return_value = None
+            patch.object(app, "fetch_usage") as read_codex, \
+            patch.object(app, "fetch_kimi_quota") as read_kimi, \
+            patch.object(app, "fetch_zcode_quota") as read_glm, \
+            patch.object(app, "ACCOUNT_STORE", app.CredentialStore(str(Path(directory)/"accounts.dat"))) as store:
+        release = threading.Event()
+
+        def quota():
+            assert release.wait(5)
+            return {"rate_limit": {"primary_window": {"used_percent": 8, "limit_window_seconds": 18000}}}
+
+        read_codex.side_effect = quota
         # Simulate login starting the app before Explorer exposes its taskbar.
         with patch.object(app.ctypes.windll.user32, "FindWindowW", return_value=0):
             bar = app.TokenDuck(dict(app.DEFAULT_CONFIG), hidden=True)
@@ -73,14 +136,44 @@ def main():
 
         def save():
             assert bar._render_pending
+            picker = bar._settings_palette
+            picker.choices["garden"].invoke()
+            with patch.object(colorchooser, "askcolor", return_value=(None, None)):
+                picker.swatches[0].invoke()
+            assert picker.scheme.get() == "garden"
+            chosen = "#558ac4"
+            with patch.object(colorchooser, "askcolor", return_value=((85, 138, 196), chosen)):
+                picker.swatches[0].invoke()
+            assert picker.scheme.get() == "custom" and picker.custom[0] == chosen
             bar._settings_save_button.invoke()
-            assert app.load_config()["quota_display"] == "used"
+            cfg = app.load_config()
+            assert cfg["quota_display"] == "used" and cfg["palette"] == "custom" and cfg["custom_colors"][0] == chosen
             assert not bar._settings_window.winfo_exists()
+            bar.show_display_settings(hidden=True)
+            assert bar._settings_palette.choices["custom"].instate(["selected"])
+            bar._settings_palette.choices["coast"].invoke()
+            bar._settings_window.destroy()
+            assert bar.cfg["palette"] == cfg["palette"] == app.load_config()["palette"]
 
         def open_accounts():
             bar.show_account_settings()
             bar.root.update_idletasks()
             handles["accounts"] = u.GetAncestor(bar._account_window.winfo_id(), 2)
+
+        def check_account():
+            button = bar._account_buttons["codex"][0]
+            button.invoke()
+            assert button.instate(["disabled"]) and bar._account_badges["codex"].get() == "进行中"
+            assert bar._account_buttons["kimi"][0].instate(["!disabled"])
+            bar.verify_account("codex")
+
+        def check_result():
+            read_codex.assert_called_once_with()
+            read_kimi.assert_not_called()
+            read_glm.assert_not_called()
+            assert bar._account_badges["codex"].get() == "已连接"
+            assert "最近读取" in bar._account_status_vars["codex"].get()
+            assert bar._account_buttons["codex"][0].instate(["!disabled"])
 
         bar.root.report_callback_exception = fail
         try:
@@ -94,13 +187,18 @@ def main():
             bar.root.after(1600, lambda: select("used"))
             bar.root.after(2400, save)
             bar.root.after(2700, open_accounts)
+            bar.root.after(3100, check_account)
             bar.root.after(3200, bar.render)
+            bar.root.after(3450, release.set)
             bar.root.after(3600, bar.apply_theme)
+            bar.root.after(4600, check_result)
             bar.root.after(5000, lambda: bar._account_window.destroy())
             bar.root.after(6200, bar.root.quit)
             bar.root.mainloop()
             assert not errors, errors
             assert all(checked.values())
+            expected = quota_palette(bar.bg, "custom", bar.cfg["custom_colors"])["providers"][0]
+            assert bar.canvas.itemcget(bar.bars[0][0][1], "fill") == expected
             assert not bar._render_pending, "Deferred data did not resume after closing the dialogs"
             assert all(any(e[2] == handles[name] for e in events) for name in ("settings", "accounts")), \
                 "Native window events were not observed for both dialogs"
@@ -108,7 +206,11 @@ def main():
                       (e[2] == handles.get("accounts") and 3000 <= e[0] < 4900)]
             flickers = [e for e in stable if e[1] in (0x8002, 0x8003, 0x800b)]
             assert not flickers, flickers[:8]
+            check_key_dialog(bar, store)
             print(json.dumps({"visible_settings_operated": True, "visible_accounts_checked": True,
+                              "palette_preview_save_cancel_and_native_bar": True,
+                              "single_provider_busy_to_verified_in_open_dialog": True,
+                              "key_failure_retry_and_reopen_during_verification": True,
                               "mode_buttons_and_save_work": True, "post_opening_show_hide_resize_events": len(flickers),
                               "native_window_events_observed": len(events),
                               "deferred_update_resumed": True, "delayed_taskbar_startup_recovers": True,

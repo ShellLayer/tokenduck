@@ -16,7 +16,7 @@ The default appearance has no separate shaded panel: only provider labels, quota
 
 1. Download `TokenDuck-VERSION-windows.zip` from [Releases](https://github.com/ShellLayer/tokenduck/releases/latest).
 2. Extract it to a permanent folder and run `TokenDuck.exe`. Python and administrator rights are not required.
-3. Right-click the widget and choose **账户与登录…** (Accounts & login). Use **开机启动** to enable startup.
+3. The first manual launch opens **账户与登录** (Accounts & login) when there are no previous quota readings. Choose **验证连接** next to a provider to check its subscription. You can reopen the window from the taskbar context menu.
 
 The current UI is primarily Chinese. Tested on **Windows 11 x64**. Windows 10, other architectures, vertical taskbars and multi-monitor combinations have not been fully validated. Binaries are currently unsigned; SHA-256 checksums are provided with each release.
 
@@ -24,7 +24,9 @@ No installer is needed. Running the executable again opens the existing instance
 
 Right-click the taskbar widget to see subscription details, with Kimi monthly totals first, followed by plans, expiry and connection issues. The widget has no hover popup or left-click action. The same menu provides manual refresh, account, display and startup settings.
 
-The default is **remaining** allowance. Choose the **剩余额度** (remaining) or **已用额度** (used) button in **显示与刷新设置…**. Percentages, bar fill and convertible allowance counts change together. Taskbar labels contain only provider names; settings and subscription details identify the selected mode. Unused Kimi windows display `100%` remaining or `0%` used. Failed refreshes keep the last reading muted and marked `*`; low-allowance colors always reflect actual remaining capacity. Healthy bars use Codex green, Kimi blue and GLM purple, matching the illustration; colors adapt to light/dark themes, turn orange at 25% remaining and red at 10%.
+The default is **remaining** allowance. Choose **剩余额度** (remaining) or **已用额度** (used) in **显示与刷新设置…**. Percentages, bar fill and convertible counts change together. Unused Kimi windows show `100%` remaining or `0%` used. Failed refreshes mute the last reading and add `*`.
+
+The classic palette uses Codex green, Kimi blue and GLM purple, as shown above. Preview Classic, Coast, Garden or Slate in display settings, or click a provider swatch to choose your own color. Save to apply. Low remaining capacity turns orange at 25% and red at 10% in every scheme.
 
 Short-term quota bars remain visible in the taskbar. Supplementary details appear as read-only rows above the actions in the right-click menu, using the current readings each time the menu opens.
 
