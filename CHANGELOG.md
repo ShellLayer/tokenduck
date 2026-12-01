@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.5.1 — 2026-12-01
+
+- Distinguish authentication failures, rate limits and temporary quota-read failures in the account manager. Retain the last failure category and time locally after recovery.
+- Give eligible read-only quota GETs one bounded retry on a transient connection or gateway failure. Leave authentication operations and rate-limited responses to their own recovery paths.
+- Recheck a partially written Codex login record and handle an official same-account token change during a request. Preserve the Kimi session on ambiguous renewal errors or quota denial after successful renewal. Keep GLM network and service failures attached to the selected source.
+
 ## 0.5.0 — 2026-11-30
 
 - Added per-provider connection checks with inline progress, retry feedback and the last successful read. First manual launches without previous quota readings open the account manager. Background startup stays silent.

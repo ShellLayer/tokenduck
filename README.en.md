@@ -26,6 +26,8 @@ Right-click the taskbar widget to see subscription details, with Kimi monthly to
 
 The default is **remaining** allowance. Choose **剩余额度** (remaining) or **已用额度** (used) in **显示与刷新设置…**. Percentages, bar fill and convertible counts change together. Unused Kimi windows show `100%` remaining or `0%` used. Failed refreshes mute the last reading and add `*`.
 
+The account window distinguishes temporary failures, rate limiting and connections that need authentication. After the next successful read, it shows the time and category of the last failed read alongside the current connection status.
+
 The classic palette uses Codex green, Kimi blue and GLM purple, as shown above. Preview Classic, Coast, Garden or Slate in display settings, or click a provider swatch to choose your own color. Save to apply. Low remaining capacity turns orange at 25% and red at 10% in every scheme.
 
 Short-term quota bars remain visible in the taskbar. Supplementary details appear as read-only rows above the actions in the right-click menu, using the current readings each time the menu opens.

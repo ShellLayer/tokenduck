@@ -178,14 +178,16 @@ class KimiSessionTests(unittest.TestCase):
         self.refresh.assert_called_once()
         self.assertEqual(self.post.call_count, 2)
 
-    def test_repeated_401_is_bounded_and_clears_invalid_session(self):
+    def test_repeated_quota_denial_keeps_successfully_renewed_session(self):
         error = HTTPError("https://example.invalid", 401, "unauthorized", {}, None)
         self.addCleanup(error.close)
         self.post.side_effect = error
-        with self.assertRaises(app.KimiAuthError):
+        with self.assertRaisesRegex(app.QuotaAuthError, "已保留独立会话") as caught:
             app._fetch_kimi_by_web()
+        self.assertIs(type(caught.exception), app.QuotaAuthError)
         self.assertEqual(self.post.call_count, 2)
-        self.discard.assert_called_once()
+        self.refresh.assert_called_once()
+        self.discard.assert_not_called()
 
 class Canvas:
     def __init__(self):
@@ -238,6 +240,7 @@ def bare_bar():
     bar.error = bar.kimi_error = bar.zcode_error = None
     bar.last_success = {name: time.time() - 600 for name in ("codex", "kimi", "zcode")}
     bar.last_refresh = None
+    bar.last_issues = {}
     bar.stop_event, bar.fetch_lock = threading.Event(), threading.Lock()
     bar._account_window = None
     bar._account_busy, bar._account_notices, bar._account_sources = {}, {}, {}
@@ -427,7 +430,7 @@ class CacheAndTimeTests(unittest.TestCase):
                 self.assertEqual(windows[0]["amount_used"], expected_used)
 
     def test_glm_monitor_can_omit_5h_reset_while_reporting_weekly_reset(self):
-        reset = time.time()+86400
+        reset = 1893456000.125
         monitor = {"code": 200, "data": {"limits": [
             {"unit": 3, "number": 5, "percentage": 0, "usage": 100, "currentValue": 0, "remaining": 100},
             {"unit": 6, "number": 1, "percentage": 20, "nextResetTime": reset*1000}]}}

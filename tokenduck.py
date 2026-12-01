@@ -19,6 +19,7 @@ import faulthandler
 import getpass
 import glob
 import hashlib
+import http.client
 import json
 import math
 import os
@@ -41,10 +42,12 @@ from decimal import Decimal
 from secure_store import CredentialStore, CredentialStoreError, protect_bytes, unprotect_bytes
 from subscription_menu import make_passive_window, native_menu_active, reset_caption, subscription_menu_rows
 from native_taskbar import TaskbarCanvas, request_open_settings
+from quota_errors import (ISSUE_LABELS, QuotaAuthError, QuotaRateLimitError, TemporaryQuotaError,
+                          issue_kind, quota_http_error)
 from quota_colors import (PalettePicker, SCHEMES, blend as _blend, contrast_text_color as _contrast_text_color,
                           quota_palette as _quota_palette, valid_custom)
 
-APP_VERSION = "0.5.0"
+APP_VERSION = "0.5.1"
 RESOURCE_DIR = os.path.dirname(os.path.abspath(__file__))
 APP_DIR = os.path.dirname(sys.executable) if getattr(sys, "frozen", False) else RESOURCE_DIR
 # 敏感数据（登录令牌）统一放 %APPDATA%，避免桌面目录被 OneDrive 等网盘同步上云
@@ -237,6 +240,28 @@ def _urlopen(request, timeout=15):
         raise
 
 
+def _read_quota_json(request, timeout, *, retry=True):
+    """Allow a single brief retry of a read-only GET within its original time budget."""
+    deadline = time.monotonic() + timeout
+    try:
+        with _urlopen(request, timeout=timeout) as response:
+            return json.load(response)
+    except (OSError, http.client.IncompleteRead) as exc:
+        if isinstance(exc, urllib.error.HTTPError):
+            transient = exc.code in (408, 502, 503, 504) and not (exc.headers and "Retry-After" in exc.headers)
+        else:
+            transient = isinstance(getattr(exc, "reason", exc),
+                                   (TimeoutError, ConnectionResetError, ConnectionAbortedError, http.client.IncompleteRead))
+        if not retry or request.get_method() != "GET" or not transient or deadline - time.monotonic() <= 0.5:
+            raise
+        time.sleep(0.25)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise
+    with _urlopen(request, timeout=remaining) as response:
+        return json.load(response)
+
+
 def _rr_points(x1, y1, x2, y2, r):
     """圆角矩形多边形顶点（配合 canvas smooth 使用）。"""
     return [x1 + r, y1, x2 - r, y1, x2, y1, x2, y1 + r,
@@ -326,39 +351,68 @@ def detect_theme_colors(exclude_rect=None):
     return _theme_palette(bg, fg)
 
 
-def fetch_usage(timeout=15):
-    """读取 auth.json 并请求用量接口，返回响应 dict。失败抛 RuntimeError。"""
-    if not os.path.exists(AUTH_PATH):
-        raise RuntimeError("未找到 Codex 登录记录，请点击“官方登录”")
-    try:
-        with open(AUTH_PATH, "r", encoding="utf-8") as f:
-            auth = json.load(f)
-        tokens = auth["tokens"]
-        access_token = tokens["access_token"]
-        account_id = tokens["account_id"]
-    except (KeyError, TypeError, json.JSONDecodeError):
-        raise RuntimeError("未找到可读取订阅的 ChatGPT 登录，请点击“官方登录”")
+def _read_codex_login():
+    """Give the official client one short interval to finish updating its file."""
+    for attempt in range(2):
+        try:
+            with open(AUTH_PATH, encoding="utf-8-sig") as file:
+                auth = json.load(file)
+        except FileNotFoundError:
+            failure = QuotaAuthError("未找到 Codex 登录记录，请在官方客户端确认登录")
+        except (OSError, ValueError):
+            failure = TemporaryQuotaError("Codex 登录记录暂时无法读取，请稍后验证")
+        else:
+            tokens = auth.get("tokens") if isinstance(auth, dict) else None
+            if isinstance(tokens, dict) and all(
+                    isinstance(tokens.get(key), str) and tokens[key].strip()
+                    for key in ("access_token", "account_id")):
+                return tokens
+            failure = QuotaAuthError("未找到可读取订阅的 ChatGPT 登录，请点击“官方登录”")
+        if attempt == 0:
+            time.sleep(0.15)
+    raise failure
 
-    req = urllib.request.Request(
-        USAGE_URL,
-        headers={
-            "Authorization": "Bearer " + access_token,
-            "ChatGPT-Account-Id": account_id,
-            "User-Agent": "tokenduck",
-            "Accept": "application/json",
-        },
-    )
-    try:
-        with _urlopen(req, timeout=timeout) as r:
-            data = json.load(r)
+
+def _codex_login_identity(tokens):
+    claims = _jwt_claims(tokens["access_token"])
+    account = claims.get("https://api.openai.com/auth")
+    user = account.get("chatgpt_user_id") if isinstance(account, dict) else None
+    return tokens["account_id"], user or claims.get("sub")
+
+
+def fetch_usage(timeout=15):
+    """Read official login snapshots without modifying or refreshing the official session."""
+    deadline = time.monotonic() + timeout
+    tokens = _read_codex_login()
+    rejected = "额度服务未接受当前 Codex 登录（HTTP 401），请在官方客户端确认登录后再验证"
+    for attempt in range(2):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TemporaryQuotaError("Codex 额度请求超时，请稍后刷新")
+        req = urllib.request.Request(USAGE_URL, headers={
+            "Authorization": "Bearer " + tokens["access_token"], "ChatGPT-Account-Id": tokens["account_id"],
+            "User-Agent": "tokenduck", "Accept": "application/json",
+        })
+        try:
+            data = _read_quota_json(req, remaining, retry=attempt == 0)
+        except urllib.error.HTTPError as exc:
+            if exc.code != 401 or attempt:
+                raise quota_http_error("Codex", exc.code, rejected) from None
+            latest = _read_codex_login()
+            if _codex_login_identity(latest) != _codex_login_identity(tokens):
+                raise TemporaryQuotaError("Codex 官方登录已切换，请刷新当前账号的额度") from None
+            if latest["access_token"] == tokens["access_token"]:
+                raise QuotaAuthError(rejected) from None
+            tokens = latest
+            continue
+        except (OSError, http.client.HTTPException):
+            raise TemporaryQuotaError("Codex 额度服务连接中断，请稍后刷新") from None
+        except ValueError:
+            raise RuntimeError("Codex 额度响应无法解析，请稍后刷新") from None
+        if not isinstance(data, dict):
+            raise RuntimeError("Codex 额度响应格式异常，请稍后刷新")
         data["subscription_until"] = _codex_subscription_until(tokens, data.get("plan_type"))
         return data
-    except urllib.error.HTTPError as e:
-        if e.code == 401:
-            raise RuntimeError("Codex 登录已过期，请点击“官方登录”重新验证")
-        raise RuntimeError("HTTP %s" % e.code)
-    except Exception as e:
-        raise RuntimeError("网络错误：%s" % e)
 
 
 # ---------- kimi：网页登录态 + 订阅额度（5h/每周窗口 + 月总额度） ----------
@@ -572,8 +626,8 @@ def _iter_leveldb_dirs():
         yield _KIMI_DESKTOP_LS
 
 
-class KimiAuthError(RuntimeError):
-    """已确认凭证失效；与断网、超时等可重试故障分开处理。"""
+class KimiAuthError(QuotaAuthError):
+    """Kimi 登录缺失、身份不符或凭证被明确拒绝。"""
 
 
 def _kimi_own_session(cred):
@@ -585,21 +639,23 @@ def _kimi_web_refresh(cred, timeout=15):
     失败抛 RuntimeError。"""
     rt = cred.get("refresh_token")
     if not rt:
-        raise KimiAuthError("kimi 网页令牌已过期且缺少 refresh_token，"
-                           "请在浏览器里打开 kimi.com 后刷新")
+        raise KimiAuthError("Kimi 会话无法续期，请在官方客户端登录并在账户页重新连接。")
     try:
         data = _connect_post(KIMI_WEB_REFRESH_URL, {"refresh_token": rt},
                              timeout=timeout)
     except urllib.error.HTTPError as e:
-        if e.code in (400, 401, 403):
-            raise KimiAuthError("kimi 网页登录已失效：请在浏览器里打开并登录 "
-                               "kimi.com 后左键刷新（或右键菜单手动设置）")
-        raise RuntimeError("kimi 网页令牌刷新 HTTP %s" % e.code)
-    except Exception as e:
-        raise RuntimeError("kimi 网页令牌刷新网络错误：%s" % e)
-    at = data.get("accessToken") or data.get("access_token")
-    if not at:
-        raise RuntimeError("kimi 网页令牌刷新响应异常，请重新设置")
+        if e.code == 401:
+            raise KimiAuthError("Kimi 续期凭证已被拒绝，请在账户页重新连接。") from e
+        if e.code in (400, 403):
+            raise RuntimeError("Kimi 续期请求被拒绝（HTTP %s），已保留会话。如持续失败，请在账户页点“连接 / 切换”。" % e.code) from e
+        raise quota_http_error("Kimi 续期", e.code, "请在账户页重新连接 Kimi。") from e
+    except (OSError, http.client.IncompleteRead) as e:
+        raise TemporaryQuotaError("Kimi 续期服务暂时无法连接，已保留会话。") from e
+    except ValueError as e:
+        raise RuntimeError("Kimi 续期响应格式异常，已保留会话。") from e
+    at = (data.get("accessToken") or data.get("access_token")) if isinstance(data, dict) else None
+    if not isinstance(at, str) or not at:
+        raise RuntimeError("Kimi 续期响应格式异常，已保留会话。")
     old_user = cred.get("_user") or _jwt_user(cred.get("access_token", ""))
     if (_jwt_exp(at) <= time.time() or not _jwt_user(at) or
             old_user and _jwt_user(at) != old_user):
@@ -701,14 +757,13 @@ def _fetch_kimi_by_api_key(key, timeout=15):
         headers={"Authorization": "Bearer " + key,
                  "Accept": "application/json", "User-Agent": "tokenduck"})
     try:
-        with _urlopen(req, timeout=timeout) as r:
-            data = json.load(r)
+        data = _read_quota_json(req, timeout)
     except urllib.error.HTTPError as e:
-        if e.code == 401:
-            raise RuntimeError("kimi API key 无效或已过期")
-        raise RuntimeError("kimi 额度 HTTP %s" % e.code)
-    except Exception as e:
-        raise RuntimeError("kimi 网络错误：%s" % e)
+        raise quota_http_error("Kimi Code", e.code, "Kimi Code key 被拒绝，请在账户页检查套餐 key。") from e
+    except (OSError, http.client.IncompleteRead) as e:
+        raise TemporaryQuotaError("Kimi Code 额度暂时无法连接，请稍后重试。") from e
+    except ValueError as e:
+        raise RuntimeError("Kimi Code 额度响应格式异常。") from e
 
     return _parse_kimi_api_quota(data)
 
@@ -831,6 +886,20 @@ def _bind_kimi_web(timeout=15, expected_user=None, *, replace_account=False,
     return cred
 
 
+def _read_kimi_web_quota(cred, timeout):
+    try:
+        data = _connect_post(KIMI_QUOTA_URL, {}, cred["access_token"], timeout)
+    except urllib.error.HTTPError as exc:
+        if exc.code == 401:
+            raise KimiAuthError("Kimi 额度访问凭证被拒绝（401），请在账户页验证连接。") from exc
+        raise quota_http_error("Kimi 额度", exc.code, "请在账户页验证 Kimi 登录。") from exc
+    except (OSError, http.client.IncompleteRead) as exc:
+        raise TemporaryQuotaError("Kimi 额度服务暂时无法连接，请稍后重试。") from exc
+    except ValueError as exc:
+        raise RuntimeError("Kimi 额度响应格式异常。") from exc
+    return _parse_kimi_web_quota(data, cred["access_token"])
+
+
 def _fetch_kimi_by_web(timeout=15):
     """请求订阅页“额度”接口：kimi 5h/每周用量窗口 + 会员月总额度。
 
@@ -844,10 +913,12 @@ def _fetch_kimi_by_web(timeout=15):
     now = time.time()
     expected_user = (cred or {}).get("_user") or _jwt_user((cred or {}).get("access_token", ""))
     expected_user = expected_user or ACCOUNT_STORE.get("kimi_account_id")
+    renewed = False
     if cred is not None and _jwt_exp(cred["access_token"]) < now + 60:
         if _kimi_own_session(cred) and cred.get("refresh_token"):
             try:
                 cred = _kimi_web_refresh(cred, timeout)
+                renewed = True
             except KimiAuthError:
                 # 仅在服务端明确拒绝凭证时重绑；断网/超时不能清除有效会话。
                 _discard_kimi_web_cred()
@@ -856,42 +927,32 @@ def _fetch_kimi_by_web(timeout=15):
             cred = None                         # 借来的令牌不刷新，重新导入
     if cred is None:
         cred = _bind_kimi_web(timeout, expected_user)
-    try:
-        data = _connect_post(KIMI_QUOTA_URL, {}, cred["access_token"], timeout)
-    except urllib.error.HTTPError as e:
-        if e.code != 401:
-            raise RuntimeError("kimi 额度 HTTP %s" % e.code)
-        # 新绑定的会话也需要按其真实来源处理，不能沿用绑定前的 own 标志。
+    for attempt in range(2):
+        try:
+            return _read_kimi_web_quota(cred, timeout)
+        except KimiAuthError as exc:
+            if renewed or attempt == 1:
+                if _kimi_own_session(cred) and cred.get("refresh_token"):
+                    # A quota-service denial does not invalidate a separate renewal credential.
+                    raise QuotaAuthError("Kimi 额度接口拒绝访问（401），已保留独立会话。请在账户页验证连接。") from exc
+                _discard_kimi_web_cred()
+                raise
         if _kimi_own_session(cred) and cred.get("refresh_token"):
             try:
                 cred = _kimi_web_refresh(cred, timeout)
+                renewed = True
+                continue
             except KimiAuthError:
-                _discard_kimi_web_cred()
-                cred = _bind_kimi_web(timeout, expected_user)
-        else:
-            _discard_kimi_web_cred()
-            cred = _bind_kimi_web(timeout, expected_user)
-        try:
-            data = _connect_post(KIMI_QUOTA_URL, {}, cred["access_token"], timeout)
-        except urllib.error.HTTPError as retry_error:
-            if retry_error.code == 401:
-                _discard_kimi_web_cred()
-                raise KimiAuthError("kimi 登录已失效：请登录 kimi.com 后重新绑定账号")
-            raise RuntimeError("kimi 额度 HTTP %s" % retry_error.code)
-        except Exception as retry_error:
-            raise RuntimeError("kimi 网络错误：%s" % retry_error)
-    except Exception as e:
-        raise RuntimeError("kimi 网络错误：%s" % e)
-
-    return _parse_kimi_web_quota(data, cred["access_token"])
+                pass
+        _discard_kimi_web_cred()
+        cred = _bind_kimi_web(timeout, expected_user)
 
 
 def connect_kimi_account(allow_browser=None, timeout=15):
     """主动连接：先验证新账号额度，全部成功后才替换加密绑定。"""
     candidate = _bind_kimi_web(timeout, replace_account=True, persist=False,
                                allow_browser=allow_browser)
-    response = _connect_post(KIMI_QUOTA_URL, {}, candidate["access_token"], timeout)
-    data = _parse_kimi_web_quota(response, candidate["access_token"])
+    data = _read_kimi_web_quota(candidate, timeout)
     _save_kimi_web_cred(candidate)
     return data
 
@@ -1133,6 +1194,37 @@ def _zcode_decrypt(value):
         raise RuntimeError("zcode 凭证解密失败（密钥不匹配或数据损坏）")
 
 
+def _read_zcode_quota(request, timeout, *, monitor=False, allow_missing_endpoint=False):
+    source = "GLM 套餐 key" if monitor else "ZCode 月度额度"
+    auth_message = ("GLM 套餐 key 验证失败（401），请核对套餐 key 和站点" if monitor else
+                    "ZCode 桌面登录验证失败（401），请在客户端重新登录后验证")
+    try:
+        payload = _read_quota_json(request, timeout)
+    except urllib.error.HTTPError as exc:
+        if allow_missing_endpoint and exc.code in (404, 405):
+            return None
+        raise quota_http_error(source, exc.code, auth_message) from exc
+    except (OSError, http.client.HTTPException) as exc:
+        raise TemporaryQuotaError(f"{source} 网络连接中断或超时，请稍后刷新") from exc
+    except ValueError as exc:
+        raise RuntimeError(f"{source} 响应格式异常，请稍后刷新") from exc
+
+    if not isinstance(payload, dict):
+        raise RuntimeError(f"{source} 响应格式异常")
+    code = str(payload.get("code"))
+    success_codes = ("0", "200") if monitor else ("0",)
+    if code not in success_codes:
+        if code in ("401", "403", "408", "429") or re.fullmatch(r"5[0-9]{2}", code):
+            raise quota_http_error(source, int(code), auth_message)
+        # Never copy vendor messages or arbitrary server-provided text into account status or logs.
+        detail = f"（服务代码 {code}）" if re.fullmatch(r"[0-9]{1,8}", code) else ""
+        raise RuntimeError(f"{source} 接口未返回额度{detail}")
+    data = payload.get("data")
+    if not isinstance(data, dict):
+        raise RuntimeError(f"{source} 额度数据格式异常")
+    return data
+
+
 def fetch_zcode_quota(timeout=15):
     """读 ZCode 桌面端凭证，查 GLM Coding Plan 额度。
 
@@ -1142,24 +1234,33 @@ def fetch_zcode_quota(timeout=15):
     回退路径：解密 credentials.json 调官方 MCP 额度接口（仅月度总额度）。
     返回 {windows, level, plan_name, until} 或月度版。失败抛 RuntimeError。"""
     # ---- 优先：monitor 接口（明文 apiKey，无需解密） ----
-    wins, level, plan_name, until = _fetch_zcode_monitor(timeout)
-    if wins is not None:
-        return {"windows": wins, "level": level,
-                "plan_name": plan_name, "until": until}
+    manual = ACCOUNT_STORE.get("zcode_key") or {}
+    key, root = _zcode_api_key(manual)
+    has_manual_key = isinstance(manual, dict) and bool(manual.get("key"))
+    monthly_available = not has_manual_key and os.path.isfile(ZCODE_CRED_PATH)
+    if key:
+        wins, level, plan_name, until = _fetch_zcode_monitor(
+            timeout, credential=(key, root), allow_missing_endpoint=monthly_available)
+        if wins is not None:
+            return {"windows": wins, "level": level,
+                    "plan_name": plan_name, "until": until}
+        if not monthly_available:
+            raise RuntimeError("GLM 套餐 key 未返回可显示的额度，请检查套餐和站点")
 
-    # ---- 回退：官方 MCP 接口（解密凭证） ----
-    manual = ACCOUNT_STORE.get("zcode_key")
-    if isinstance(manual, dict) and manual.get("key"):
-        raise RuntimeError("未能读取已选套餐 key 的额度，请检查站点、网络或 key")
-    if not os.path.exists(ZCODE_CRED_PATH):
-        raise RuntimeError("请先在 ZCode 桌面端登录，或添加套餐 key")
+    # Older desktop plans only expose a monthly usage endpoint.
+    if not monthly_available:
+        raise QuotaAuthError("请先在 ZCode 桌面端登录，或添加套餐 key")
     try:
         with open(ZCODE_CRED_PATH, "r", encoding="utf-8") as f:
             cred = json.load(f)
         zjwt = _zcode_decrypt(cred["zcodejwttoken"])
         at = _zcode_decrypt(cred["oauth:bigmodel:access_token"])
-    except (KeyError, json.JSONDecodeError):
-        raise RuntimeError("zcode credentials.json 格式异常，请重新登录 ZCode")
+    except (FileNotFoundError, KeyError) as exc:
+        raise QuotaAuthError("ZCode 桌面端尚未提供完整登录，请在客户端确认账号后验证") from exc
+    except (OSError, json.JSONDecodeError) as exc:
+        raise TemporaryQuotaError("暂时无法读取 ZCode 登录文件，请等待客户端就绪后刷新") from exc
+    except (TypeError, ValueError) as exc:
+        raise RuntimeError("ZCode 登录文件格式异常，请在客户端检查登录状态") from exc
 
     req = urllib.request.Request(
         ZCODE_USAGE_URL,
@@ -1170,19 +1271,10 @@ def fetch_zcode_quota(timeout=15):
             "Accept": "application/json",
             "User-Agent": "tokenduck",
         })
-    try:
-        with _urlopen(req, timeout=timeout) as r:
-            data = json.load(r)
-    except urllib.error.HTTPError as e:
-        if e.code == 401:
-            raise RuntimeError("zcode 登录已过期 (401)，请打开 ZCode 桌面端重新登录")
-        raise RuntimeError("zcode 额度 HTTP %s" % e.code)
-    except Exception as e:
-        raise RuntimeError("zcode 网络错误：%s" % e)
-    if data.get("code") not in (0, "0"):
-        raise RuntimeError("zcode 接口错误：%s" % data.get("msg", "?"))
-    d = data.get("data") or {}
+    d = _read_zcode_quota(req, timeout)
     tu = d.get("total_usage") or {}
+    if not isinstance(tu, dict):
+        raise RuntimeError("ZCode 月度额度数据格式异常")
     used, limit = _num(tu.get("used")), _num(tu.get("limit"))
     remaining = _num(tu.get("remaining"))
     if used is not None and limit:
@@ -1204,10 +1296,11 @@ def fetch_zcode_quota(timeout=15):
     }
 
 
-def _zcode_api_key():
+def _zcode_api_key(manual=None):
     """从 ~/.zcode/v2/config.json 取 coding-plan 的明文 apiKey 及其站点。
     返回 (key, root_url)，找不到返回 (None, None)。"""
-    manual = ACCOUNT_STORE.get("zcode_key")
+    if manual is None:
+        manual = ACCOUNT_STORE.get("zcode_key")
     if isinstance(manual, dict) and manual.get("key"):
         site = manual.get("site")
         if site not in ("bigmodel", "zai"):
@@ -1216,8 +1309,10 @@ def _zcode_api_key():
     try:
         with open(ZCODE_CFG_PATH, "r", encoding="utf-8") as f:
             cfg = json.load(f)
-    except Exception:
+    except FileNotFoundError:
         return None, None
+    except (ValueError, OSError) as exc:
+        raise TemporaryQuotaError("暂时无法读取 ZCode 套餐配置，请等待客户端就绪后刷新") from exc
     provs = cfg.get("provider") or {}
     # bigmodel-coding-plan（国内）/ zai-coding-plan（国际）优先于 start-plan
     for pid in sorted(provs):
@@ -1241,7 +1336,7 @@ def _zcode_api_key():
     return None, None
 
 
-def _fetch_zcode_monitor(timeout=15, credential=None):
+def _fetch_zcode_monitor(timeout=15, credential=None, *, allow_missing_endpoint=False):
     """用明文 apiKey 调 monitor 接口。返回 (windows, level, plan_name, until)。
     windows 为 None 表示不可用（回退旧路径）。"""
     key, root = credential if credential is not None else _zcode_api_key()
@@ -1249,17 +1344,14 @@ def _fetch_zcode_monitor(timeout=15, credential=None):
         return None, None, None, None
     headers = {"Authorization": "Bearer " + key,
                "Accept": "application/json", "User-Agent": "ZCode/3.14.4"}
-    try:
-        with _urlopen(urllib.request.Request(
-                root + ZCODE_MONITOR_PATH, headers=headers), timeout=timeout) as r:
-            data = json.load(r)
-        if data.get("code") not in (0, "0", 200, "200"):
-            return None, None, None, None
-        limits = (data.get("data") or {}).get("limits") or []
-    except Exception:
+    request = urllib.request.Request(root + ZCODE_MONITOR_PATH, headers=headers)
+    data = _read_zcode_quota(request, timeout, monitor=True, allow_missing_endpoint=allow_missing_endpoint)
+    if data is None:
         return None, None, None, None
-
-    level = (data.get("data") or {}).get("level")
+    limits = data.get("limits", [])
+    if not isinstance(limits, list) or any(not isinstance(limit, dict) for limit in limits):
+        raise RuntimeError("GLM 套餐额度数据格式异常")
+    level = data.get("level")
     wins = []
     for x in limits:
         # unit: 3=小时(number=小时数)， 6=周(number=周数)——与 magpie 的 zcodeSpan 一致
@@ -1457,6 +1549,15 @@ _CACHE_FIELDS = {
 }
 
 
+def _public_issue(value):
+    if not isinstance(value, dict):
+        return None
+    kind, at = value.get("kind"), _num(value.get("at"))
+    if isinstance(kind, str) and kind in ISSUE_LABELS and at is not None and 0 < at <= time.time() + 60:
+        return {"kind": kind, "at": at}
+    return None
+
+
 def load_usage_cache():
     """加载上次成功额度；缓存永远以待刷新状态显示，不代表当前实时额度。"""
     try:
@@ -1472,6 +1573,9 @@ def load_usage_cache():
             if (saved_at is not None and 0 < saved_at <= time.time() + 60 and
                     _display_windows(name, data)):
                 entries[name] = {"saved_at": saved_at, "data": data}
+            issue = _public_issue(entry.get("last_issue"))
+            if issue:
+                entries.setdefault(name, {})["last_issue"] = issue
         return entries
     except (OSError, ValueError, TypeError, AttributeError):
         return {}
@@ -1486,6 +1590,9 @@ def save_usage_cache(entries):
         if isinstance(data, dict) and _num(entry.get("saved_at")) is not None:
             safe[name] = {"saved_at": entry["saved_at"],
                           "data": {k: data[k] for k in fields if k in data}}
+        issue = _public_issue(entry.get("last_issue"))
+        if issue:
+            safe.setdefault(name, {})["last_issue"] = issue
     tmp = CACHE_PATH + ".tmp"
     try:
         os.makedirs(DATA_DIR, exist_ok=True)
@@ -1541,7 +1648,8 @@ class TokenDuck:
         self.kimi_error = "上次记录，等待刷新" if self.kimi_data else None
         self.zcode_data = cached.get("zcode", {}).get("data")
         self.zcode_error = "上次记录，等待刷新" if self.zcode_data else None
-        self.last_success = {name: entry["saved_at"] for name, entry in cached.items()}
+        self.last_success = {name: entry["saved_at"] for name, entry in cached.items() if "saved_at" in entry}
+        self.last_issues = {name: entry["last_issue"] for name, entry in cached.items() if "last_issue" in entry}
         self.last_refresh = None
         self.width = 120
         self._menu_active = False
@@ -1674,22 +1782,23 @@ class TokenDuck:
 
     # ---------- 数据 ----------
 
-    def _accept_quota(self, provider, data):
+    def _accept_quota(self, provider, data, *, new_connection=False):
         data_field, error_field = _ACCOUNT_FIELDS[provider]
         setattr(self, data_field, data)
         setattr(self, error_field, None)
         self.last_success[provider] = time.time()
+        if new_connection:
+            self.last_issues.pop(provider, None)
 
     def _fetch_provider(self, provider):
         fetch = {"codex": fetch_usage, "kimi": fetch_kimi_quota, "zcode": fetch_zcode_quota}[provider]
         try:
             self._accept_quota(provider, fetch())
-        except RuntimeError as exc:
-            setattr(self, _ACCOUNT_FIELDS[provider][1], str(exc))
-            _dbg("%s 获取失败: %s" % (provider, exc))
         except Exception as exc:
-            setattr(self, _ACCOUNT_FIELDS[provider][1], "读取失败，请稍后重试（%s）" % type(exc).__name__)
-            _dbg("%s 获取异常: %s" % (provider, type(exc).__name__))
+            message = str(exc) if isinstance(exc, RuntimeError) else "读取失败，请稍后重试（%s）" % type(exc).__name__
+            setattr(self, _ACCOUNT_FIELDS[provider][1], message)
+            self.last_issues[provider] = {"kind": issue_kind(exc), "at": time.time()}
+            _dbg("%s 获取失败: %s" % (provider, type(exc).__name__))
 
     def fetch_once(self):
         if not self.fetch_lock.acquire(blocking=False):
@@ -1716,6 +1825,7 @@ class TokenDuck:
     def _forget_quota(self, provider):
         setattr(self, _ACCOUNT_FIELDS[provider][0], None)
         self.last_success.pop(provider, None)
+        self.last_issues.pop(provider, None)
 
     def _check_one(self, provider, *, new_login=False):
         with self.fetch_lock:
@@ -1730,7 +1840,8 @@ class TokenDuck:
         self.render()
 
     def _save_cache(self):
-        save_usage_cache({name: {"data": data, "saved_at": self.last_success.get(name)}
+        save_usage_cache({name: {"data": data, "saved_at": self.last_success.get(name),
+                                 "last_issue": self.last_issues.get(name)}
                           for name, data in (("codex", self.data),
                                              ("kimi", self.kimi_data),
                                              ("zcode", self.zcode_data))})
@@ -2325,6 +2436,7 @@ class TokenDuck:
             verified = datetime.fromtimestamp(stamp).strftime("最近读取 %m-%d %H:%M:%S") if stamp else ""
             busy = self._account_busy.get(provider)
             notice = self._account_notices.get(provider)
+            issue = self.last_issues.get(provider)
             if busy:
                 badge, detail = "进行中", busy
             elif notice:
@@ -2333,11 +2445,15 @@ class TokenDuck:
             elif error == "上次记录，等待刷新":
                 badge, detail = "待验证", " · ".join(filter(None, ("上次记录", verified)))
             elif error:
-                badge, detail = "待重试", error + ("\n" + verified if verified else "")
+                badge = ISSUE_LABELS[issue["kind"]] if issue else "待重试"
+                detail = error + ("\n" + verified if verified else "")
             elif stamp and not _display_windows(provider, getattr(self, data_field)):
                 badge, detail = "暂无额度", "服务已响应，当前未提供额度窗口。 " + verified
             elif stamp:
                 badge, detail = "已连接", " · ".join(filter(None, (source, verified)))
+                if issue:
+                    when = datetime.fromtimestamp(issue["at"]).strftime("%m-%d %H:%M")
+                    detail += "\n上次异常 " + when + " · " + ISSUE_LABELS[issue["kind"]]
             else:
                 badge, detail = "待连接", _LOGIN_HINTS[provider]
             self._account_badges[provider].set(badge)
@@ -2464,7 +2580,7 @@ class TokenDuck:
                     data = {"windows": wins, "level": level, "plan_name": name, "until": until}
                     changes = {field: {"key": key, "site": site}}
                 ACCOUNT_STORE.update(changes)
-                self._accept_quota(provider, data)
+                self._accept_quota(provider, data, new_connection=True)
             self._save_cache()
 
     def connect_codex(self):
@@ -2502,7 +2618,7 @@ class TokenDuck:
                 except (RuntimeError, OSError) as exc:
                     reason = str(exc) if isinstance(exc, RuntimeError) else "请检查网络后重试"
                     raise RuntimeError("连接失败，已保留原绑定。" + reason) from exc
-                self._accept_quota("kimi", data)
+                self._accept_quota("kimi", data, new_connection=True)
                 self._save_cache()
 
         def remember(error):

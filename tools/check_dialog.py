@@ -89,6 +89,8 @@ def main():
 
         def quota():
             assert release.wait(5)
+            if read_codex.call_count == 1:
+                raise app.TemporaryQuotaError("合成的临时服务故障")
             return {"rate_limit": {"primary_window": {"used_percent": 8, "limit_window_seconds": 18000}}}
 
         read_codex.side_effect = quota
@@ -167,12 +169,18 @@ def main():
             assert bar._account_buttons["kimi"][0].instate(["!disabled"])
             bar.verify_account("codex")
 
-        def check_result():
+        def retry_account():
             read_codex.assert_called_once_with()
+            assert bar._account_badges["codex"].get() == "暂时不可用"
+            bar._account_buttons["codex"][0].invoke()
+
+        def check_result():
+            assert read_codex.call_count == 2
             read_kimi.assert_not_called()
             read_glm.assert_not_called()
             assert bar._account_badges["codex"].get() == "已连接"
             assert "最近读取" in bar._account_status_vars["codex"].get()
+            assert "上次异常" in bar._account_status_vars["codex"].get()
             assert bar._account_buttons["codex"][0].instate(["!disabled"])
 
         bar.root.report_callback_exception = fail
@@ -191,6 +199,7 @@ def main():
             bar.root.after(3200, bar.render)
             bar.root.after(3450, release.set)
             bar.root.after(3600, bar.apply_theme)
+            bar.root.after(3900, retry_account)
             bar.root.after(4600, check_result)
             bar.root.after(5000, lambda: bar._account_window.destroy())
             bar.root.after(6200, bar.root.quit)
