@@ -112,11 +112,20 @@ def subscription_menu_rows(sections):
         months = [w for w in windows if w.get("tag") == "月"]
         plan = _short_plan(provider, section.get("plan"))
         title = "GLM / ZCode" if provider == "zcode" else section["title"]
-        suffix = plan or ("已连接" if windows else "等待获取")
-        if section.get("error") and windows:
-            suffix += "（旧读数）"
-        rows.append((_menu_label(title + " · " + suffix), True))
         kind = "已用" if section.get("display_mode") == "used" else "剩余"
+        suffix = plan or ("已连接" if windows else "等待获取")
+        if provider == "codex" and len(windows) == 1:
+            period = {"w": "周额度", "5h": "5 小时额度"}.get(windows[0]["tag"])
+            if period:
+                suffix = " · ".join(filter(None, (plan, period)))
+        if provider == "zcode" and windows and not months:
+            suffix = " · ".join(filter(None, (plan, kind)))
+        if section.get("error"):
+            if windows:
+                suffix = "旧读数" if suffix == "已连接" else suffix + "（旧读数）"
+            elif not plan:
+                suffix = "待验证"
+        rows.append((_menu_label(title + " · " + suffix), True))
         for window in months:
             percent = window.get("display_percent", window["remaining"])
             line = "月总额度：%s %d%%" % (kind, percent)
@@ -133,17 +142,21 @@ def subscription_menu_rows(sections):
             for window in windows:
                 if window.get("tag") == "月":
                     continue
-                line = "%s：%s" % (window["label"], window.get("detail") or
-                                     "%s %d%%" % (kind, window.get("display_percent", window["remaining"])))
-                if window.get("detail"):
-                    line += " · %d%%" % window.get("display_percent", window["remaining"])
+                label = window["label"].removesuffix("额度")
+                percent = "%d%%" % window.get("display_percent", window["remaining"])
+                detail = window.get("detail", "").removeprefix(kind + " ")
+                if months:
+                    label += " " + kind
+                line = label + " " + " · ".join(filter(None, (detail, percent)))
+                timing = window.get("reset", "")
+                if window["tag"] == "5h" and ("滚动" in timing or "消耗 5 小时后恢复" in timing):
+                    line += " · 滚动恢复"
                 rows.append((_menu_label(line), False))
         for note in section.get("notes", []):
             rows.append((_menu_label(note), False))
-        if provider == "zcode" and any(w.get("tag") == "5h" and
-                ("滚动" in w.get("reset", "") or "消耗 5 小时后恢复" in w.get("reset", "")) for w in windows):
-            rows.append(("5 小时额度按消耗时间动态恢复", False))
-        if section.get("error"):
+        if section.get("error") == "上次记录，等待刷新":
+            rows.append((section.get("updated") or "等待刷新", False))
+        elif section.get("error"):
             rows.append((_menu_label("读取失败：" + str(section["error"])), False))
             if section.get("updated"):
                 rows.append((_menu_label(section["updated"]), False))

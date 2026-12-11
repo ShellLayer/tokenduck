@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.6.0 — 2026-12-12
+
+- Labeled single and unusual quota windows, kept progress bars visible at larger font sizes and made depleted percentages visible in red. Added a live settings preview using sample data and the taskbar layout.
+- Reduced repeated text in the context menu while retaining GLM counts, Kimi monthly totals and subscription dates. Moved login options into provider menus and separated operation feedback from current account status.
+- Added cancellation for first-time Codex login and protected existing official login records from a second CLI login. Added explicit GLM key destination selection when the site is unknown.
+- Coordinated refreshes per provider, validated cache records independently and cleared old quota data before changing connections. Added a one-time check at a known reset time.
+- Skipped unchanged native repaints, reserved space for the stale mark and isolated startup errors from subscription status.
+
 ## 0.5.1 — 2026-12-01
 
 - Distinguish authentication failures, rate limits and temporary quota-read failures in the account manager. Retain the last failure category and time locally after recovery.

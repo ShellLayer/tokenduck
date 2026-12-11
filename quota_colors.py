@@ -61,9 +61,10 @@ def quota_palette(bg, scheme="classic", custom=()):
 
 
 class PalettePicker(ttk.Frame):
-    def __init__(self, parent, bg, scheme, custom):
+    def __init__(self, parent, bg, scheme, custom, on_change=None):
         super().__init__(parent)
         self.taskbar_bg = bg
+        self.on_change = on_change
         self.scheme = tk.StringVar(self, value=scheme)
         self.custom = list(custom)
         self.choices, self.swatches = {}, []
@@ -102,6 +103,8 @@ class PalettePicker(ttk.Frame):
         colors = quota_palette(self.taskbar_bg, self.scheme.get(), self.custom)["providers"]
         for color, button in zip(colors, self.swatches):
             button.configure(image=self._sample([color]))
+        if self.on_change:
+            self.on_change(self.scheme.get(), list(self.custom))
 
     def pick(self, index):
         scheme = self.scheme.get()
@@ -122,3 +125,4 @@ class PalettePicker(ttk.Frame):
         self.choices.clear()
         self.swatches.clear()
         self.scheme = None
+        self.on_change = None

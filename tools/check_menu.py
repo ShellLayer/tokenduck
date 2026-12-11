@@ -44,7 +44,7 @@ def main():
             assert sum(label == "立即刷新" for label in labels) == 1
             assert sum("月总额度：" in label for label in labels) == 1
             assert any("最后成功更新" in label for label in labels) == stale
-            assert any("每周额度：" in label and ("2,626 / 60,000" if mode == "used" else
+            assert any("每周 " in label and ("2,626 / 60,000" if mode == "used" else
                        "57,374 / 60,000") in label for label in labels)
             assert not bar.canvas.bind("<Enter>") and not bar.canvas.bind("<Leave>")
             assert not bar.canvas.bind("<Button-1>")
@@ -64,8 +64,14 @@ def main():
                 patch.object(app, "CONFIG_PATH", str(Path(directory)/"config.json")):
             for mode in ("used", "remaining"):
                 bar.show_display_settings(hidden=True)
+                preview = bar._settings_preview
+                assert preview.tb_h == bar.tb_h and preview.canvas is not bar.canvas
+                old_mode = bar.quota_display()
                 bar._settings_mode_buttons[mode].invoke()
                 assert bar._settings_mode_buttons[mode].instate(["selected"])
+                assert preview.quota_display() == mode and bar.quota_display() == old_mode
+                expected = "周 18%" if mode == "used" else "周 82%"
+                assert preview.canvas.itemcget(preview.seg_texts[0][0], "text") == expected
                 bar._settings_save_button.invoke()
                 assert bar.quota_display() == mode and app.load_config()["quota_display"] == mode
         bar.root.attributes("-alpha", 0.0)
@@ -85,6 +91,7 @@ def main():
             geometry.assert_not_called()
         window.destroy()
         print(json.dumps({"menu_checks": reports, "mode_buttons_save_both_values": True,
+                          "isolated_preview_matches_mode": True,
                           "dialog_blocks_taskbar_lifts_and_moves": True,
                           "popup_posted": False, "screen_capture_used": False}))
     finally:

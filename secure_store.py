@@ -163,7 +163,9 @@ class CredentialStore:
             manual = values.get("zcode_key")
             zcode = "ZCode 桌面端"
             if isinstance(manual, dict) and manual.get("key"):
-                zcode = "Z.ai 套餐 key" if manual.get("site") == "zai" else "BigModel 套餐 key"
+                site = manual.get("site")
+                zcode = ("Z.ai 套餐 key" if site == "zai" else "BigModel 套餐 key" if site == "bigmodel"
+                         else "手动套餐 key（站点待确认）")
             return {"kimi": kimi, "zcode": zcode}
 
     def update(self, changes=None, remove=()):

@@ -239,10 +239,12 @@ def bare_bar():
     bar.zcode_data = {"windows": [{"tag": "5h", "used_percent": 50}]}
     bar.error = bar.kimi_error = bar.zcode_error = None
     bar.last_success = {name: time.time() - 600 for name in ("codex", "kimi", "zcode")}
-    bar.last_refresh = None
     bar.last_issues = {}
-    bar.stop_event, bar.fetch_lock = threading.Event(), threading.Lock()
+    bar.stop_event = threading.Event()
+    bar._init_refresh_state()
     bar._account_window = None
+    bar._codex_login = None
+    bar._account_callbacks = {}
     bar._account_busy, bar._account_notices, bar._account_sources = {}, {}, {}
     bar.width, bar.chip = 190, None
     bar.font = bar.font_seg = bar.font_top = bar.font_cd = Font()
@@ -308,7 +310,7 @@ class DisplayTests(unittest.TestCase):
         bar.kimi_data = {"windows": [{"tag": "5h", "used_percent": 25}]}
         with patch.object(app.ctypes, "windll", type("DLL", (), {"user32": User32()})()):
             bar.render()
-        self.assertEqual(bar.canvas.items["pct1-0"]["text"], "25%")
+        self.assertEqual(bar.canvas.items["pct1-0"]["text"], "5h 25%")
         self.assertEqual(bar.canvas.items["label1"]["text"], "kimi")
         x0, _, x1, _ = bar.canvas.items["bg1-0"]["coords"]
         fx0, _, fx1, _ = bar.canvas.items["fg1-0"]["coords"]
@@ -331,7 +333,7 @@ class DisplayTests(unittest.TestCase):
         bar.kimi_data = {"windows": [{"tag": "5h", "used_percent": 98}]}
         with patch.object(app.ctypes, "windll", type("DLL", (), {"user32": User32()})()):
             bar.render()
-        self.assertEqual(bar.canvas.items["pct1-0"]["text"], "98%")
+        self.assertEqual(bar.canvas.items["pct1-0"]["text"], "5h 98%")
         self.assertEqual(bar.canvas.items["fg1-0"]["fill"], app._quota_palette("#1c1c1c")["critical"])
 
     def test_full_quota_actually_renders_as_100_percent(self):
@@ -378,19 +380,22 @@ class DisplayTests(unittest.TestCase):
         old_data = bar.kimi_data
         completed = threading.Event()
         bar.root.after = lambda *args: completed.set()
-        bar.fetch_lock.acquire()
+        bar._provider_locks["kimi"].acquire()
         replacement = app._parse_kimi_web_quota(full_quota())
+        def connect(_allow, *, commit):
+            commit(replacement, lambda: None)
+            return replacement
         with patch.object(app.ACCOUNT_STORE, "update") as remove, \
              patch.object(bar, "_save_cache"), \
-             patch.object(app, "connect_kimi_account", return_value=replacement):
+             patch.object(app, "connect_kimi_account", side_effect=connect):
             try:
                 bar.rebind_kimi()
                 self.assertIs(bar.kimi_data, old_data)
                 remove.assert_not_called()
             finally:
-                bar.fetch_lock.release()
+                bar._provider_locks["kimi"].release()
             self.assertTrue(completed.wait(2), "rebind worker did not finish")
-        self.assertIs(bar.kimi_data, replacement)
+        self.assertEqual(bar.kimi_data, replacement)
         self.assertIsNone(bar.kimi_error)
 
     def test_failed_switch_preserves_live_quota_and_reports_failure_in_accounts(self):

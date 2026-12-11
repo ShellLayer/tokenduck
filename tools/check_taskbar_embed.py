@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 import sys
 import time
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from native_taskbar import OPEN_SETTINGS, colorref
@@ -59,13 +60,24 @@ def main():
         expected = colorref(canvas.itemcget(item, "fill"))
         foreground = u.GetForegroundWindow()
         pixels = []
-        for _ in range(8):
+        for _ in range(20):
             u.SetWindowPos(shell, -1, 0, 0, 0, 0, 0x13)
             ctypes.WinDLL("dwmapi").DwmFlush()
             pixels.append(pixel(point))
             assert u.GetAncestor(canvas.hwnd, 1) == shell
         assert all(pixel == expected for pixel in pixels), (pixels, expected)
         assert u.GetForegroundWindow() == foreground
+        with patch.object(u, "InvalidateRect", wraps=u.InvalidateRect) as invalidate:
+            for _ in range(30):
+                bar.anchor()
+            assert not invalidate.called, "Unchanged layout caused native repaints"
+        for attempt in range(10):
+            bar.kimi_error = "temporary" if attempt % 2 == 0 else None
+            bar.render()
+            u.UpdateWindow(canvas.hwnd)
+            ctypes.WinDLL("dwmapi").DwmFlush()
+            assert canvas.screen_rect() == (left, top, right, bottom)
+            assert pixel(point) == colorref(canvas.itemcget(item, "fill"))
         contexts = []
         canvas.bind("<ButtonRelease-3>", lambda event: contexts.append((event.x_root, event.y_root)))
         u.PostMessageW(canvas._input_hwnd, 0x205, 0, ((blank[1]-top) << 16) | (blank[0]-left))
@@ -87,6 +99,8 @@ def main():
         Path("build").mkdir(exist_ok=True)
         canvas.save_render("build/native-meter-validation.png")
         print(json.dumps({"native_taskbar_child": True, "parent_raises_without_occlusion": len(pixels),
+                          "unchanged_ticks_without_repaint": 30,
+                          "error_recovery_without_geometry_changes": 10,
                           "recovery_callbacks": 0, "foreground_unchanged": True,
                           "child_recreation_preserves_engine": True, "reopen_request_delivered": True,
                           "unshaded_background_pixel_unchanged": True, "blank_area_context_target": True,

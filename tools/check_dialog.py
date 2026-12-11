@@ -41,11 +41,12 @@ def check_key_dialog(bar, store):
     with patch.object(app, "_fetch_kimi_by_api_key", side_effect=validate) as verify:
         bar._save_browser_option(True)
         bar.show_account_settings()
-        browser = next(w for w in widgets(bar._account_window) if isinstance(w, app.ttk.Checkbutton))
-        assert browser.instate(["selected"])
-        browser.invoke()
+        methods = bar._account_buttons["kimi"][1]
+        menu = methods.nametowidget(str(methods["menu"]))
+        assert menu.type("end") == "checkbutton" and bar._browser_option.get()
+        menu.invoke("end")
         assert not app.load_config()["allow_browser_import"]
-        bar.configure_key("kimi")
+        menu.invoke("Kimi Code key…")
         account = bar._account_window
         key_window = next(w for w in account.winfo_children() if isinstance(w, app.tk.Toplevel))
         entry = next(w for w in widgets(key_window) if isinstance(w, app.ttk.Entry))
@@ -54,7 +55,8 @@ def check_key_dialog(bar, store):
         entry.insert(0, "first-fixture")
         submit.invoke()
         wait_until(lambda: "kimi" not in bar._account_busy)
-        assert key_window.winfo_exists() and "测试 key 无效" in bar._account_status_vars["kimi"].get()
+        assert key_window.winfo_exists() and "测试 key 无效" in bar._account_notice_text.get()
+        assert "测试 key 无效" not in bar._account_status_vars["kimi"].get()
         assert not store.get("kimi_api_key") and submit.instate(["!disabled"])
         entry.insert(0, "second-fixture")
         submit.invoke()
@@ -66,7 +68,45 @@ def check_key_dialog(bar, store):
         wait_until(lambda: bar._account_badges["kimi"].get() == "已连接" and
                    "Kimi Code key" in bar._account_status_vars["kimi"].get())
         assert verify.call_count == 2 and store.get("kimi_api_key") == "second-fixture"
+        methods = bar._account_buttons["zcode"][1]
+        menu = methods.nametowidget(str(methods["menu"]))
+        menu.invoke("套餐 key…")
+        glm_window = next(w for w in bar._account_window.winfo_children() if isinstance(w, app.tk.Toplevel))
+        submit = next(w for w in widgets(glm_window) if isinstance(w, app.ttk.Button)
+                      and w.cget("text") == "选择站点后验证")
+        assert submit.instate(["disabled"])
+        radio = next(w for w in widgets(glm_window) if isinstance(w, app.ttk.Radiobutton) and w.cget("text") == "Z.ai")
+        radio.invoke()
+        assert submit.instate(["!disabled"]) and "Z.ai" in submit.cget("text")
+        glm_window.destroy()
         bar._account_window.destroy()
+
+
+def check_connection_menu(bar, user32):
+    """Exercise keyboard invocation and guard against spurious closure on a data update."""
+    user32.EndMenu.argtypes = []
+    bar.show_account_settings()
+    button = bar._account_buttons["kimi"][1]
+    samples = []
+
+    def post():
+        button.focus_force()
+        button.event_generate("<KeyPress-Down>")
+
+    def close():
+        if app.native_menu_active():
+            user32.EndMenu()
+
+    bar.root.after(150, post)
+    bar.root.after(450, lambda: samples.append(app.native_menu_active()))
+    bar.root.after(550, bar._data_updated)
+    bar.root.after(750, bar.anchor)
+    bar.root.after(1050, lambda: samples.append(app.native_menu_active()))
+    bar.root.after(1200, close)
+    bar.root.after(1450, bar.root.quit)
+    bar.root.mainloop()
+    assert samples == [True, True], "Connection menu closed unexpectedly"
+    bar._account_window.destroy()
 
 
 def main():
@@ -84,6 +124,8 @@ def main():
             patch.object(app, "fetch_usage") as read_codex, \
             patch.object(app, "fetch_kimi_quota") as read_kimi, \
             patch.object(app, "fetch_zcode_quota") as read_glm, \
+            patch.object(app, "_urlopen", side_effect=AssertionError("Unexpected live quota request")), \
+            patch.object(app, "subprocess") as processes, \
             patch.object(app, "ACCOUNT_STORE", app.CredentialStore(str(Path(directory)/"accounts.dat"))) as store:
         release = threading.Event()
 
@@ -135,11 +177,22 @@ def main():
             assert bar._settings_window.state() == "normal"
             bar._settings_mode_buttons[mode].invoke()
             checked[mode] = bar._settings_mode_buttons[mode].instate(["selected"])
+            preview = bar._settings_preview
+            assert preview.quota_display() == mode and bar.quota_display() == "remaining"
+            field = bar._settings_fields["data_font_size"]
+            field.set("14" if mode == "used" else "7")
+            assert preview.cfg["data_font_size"] == int(field.get())
+            assert all(preview.canvas.coords(row[0][0])[2] > 0 for row in preview.bars)
+            bar._settings_fields["offset_x"].set("12" if mode == "used" else "4")
+            assert preview.cfg["offset_x"] in (12, 4)
+            assert preview.canvas.winfo_ismapped()
 
         def save():
             assert bar._render_pending
             picker = bar._settings_palette
             picker.choices["garden"].invoke()
+            preview = bar._settings_preview
+            assert preview.canvas.itemcget(preview.bars[0][0][1], "fill") == quota_palette(bar.bg, "garden")["providers"][0]
             with patch.object(colorchooser, "askcolor", return_value=(None, None)):
                 picker.swatches[0].invoke()
             assert picker.scheme.get() == "garden"
@@ -147,8 +200,12 @@ def main():
             with patch.object(colorchooser, "askcolor", return_value=((85, 138, 196), chosen)):
                 picker.swatches[0].invoke()
             assert picker.scheme.get() == "custom" and picker.custom[0] == chosen
+            assert bar.cfg == app.DEFAULT_CONFIG
+            assert preview.canvas.itemcget(preview.bars[0][0][1], "fill") == quota_palette(
+                bar.bg, "custom", picker.custom)["providers"][0]
             bar._settings_save_button.invoke()
             cfg = app.load_config()
+            assert cfg["data_font_size"] == 14 and cfg["offset_x"] == 12
             assert cfg["quota_display"] == "used" and cfg["palette"] == "custom" and cfg["custom_colors"][0] == chosen
             assert not bar._settings_window.winfo_exists()
             bar.show_display_settings(hidden=True)
@@ -215,8 +272,12 @@ def main():
                       (e[2] == handles.get("accounts") and 3000 <= e[0] < 4900)]
             flickers = [e for e in stable if e[1] in (0x8002, 0x8003, 0x800b)]
             assert not flickers, flickers[:8]
+            check_connection_menu(bar, u)
             check_key_dialog(bar, store)
+            assert not errors, errors
+            processes.Popen.assert_not_called()
             print(json.dumps({"visible_settings_operated": True, "visible_accounts_checked": True,
+                              "keyboard_connection_menu_stable": True, "glm_explicit_destination": True,
                               "palette_preview_save_cancel_and_native_bar": True,
                               "single_provider_busy_to_verified_in_open_dialog": True,
                               "key_failure_retry_and_reopen_during_verification": True,

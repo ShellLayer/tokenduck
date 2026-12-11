@@ -214,20 +214,30 @@ class SubscriptionMenuTests(unittest.TestCase):
         bar.zcode_data = {"windows": [
             {"tag": "5h", "used_percent": 0, "amount": 12000, "amount_left": 12000},
             {"tag": "w", "used_percent": 4, "amount": 60000, "amount_left": 57374}]}
-        for mode, first, second in (("remaining", "剩余 12,000 / 12,000 · 100%", "剩余 57,374 / 60,000 · 96%"),
-                                    ("used", "已用 0 / 12,000 · 0%", "已用 2,626 / 60,000 · 4%")):
+        for mode, kind, first, second in (("remaining", "剩余", "12,000 / 12,000 · 100%", "57,374 / 60,000 · 96%"),
+                                          ("used", "已用", "0 / 12,000 · 0%", "2,626 / 60,000 · 4%")):
             with self.subTest(mode=mode):
                 bar.cfg = dict(app.DEFAULT_CONFIG, quota_display=mode)
                 text = self.menu_text(bar)
-                self.assertIn("5 小时额度：" + first, text)
-                self.assertIn("每周额度：" + second, text)
+                self.assertIn("GLM / ZCode · " + kind, text)
+                self.assertIn("5 小时 " + first + " · 滚动恢复", text)
+                self.assertIn("每周 " + second, text)
                 self.assertNotIn("万", text)
+
+    def test_codex_single_period_is_in_heading_without_repeating_the_percentage(self):
+        bar = sample_bar()
+        bar.data = {"plan_type": "plus", "rate_limit": {"primary_window": {
+            "used_percent": 37, "limit_window_seconds": 604800}}}
+        text = self.menu_text(bar)
+        self.assertIn("Codex · Plus · 周额度", text)
+        self.assertNotIn("63%", text)
 
     def test_glm_percentage_alone_does_not_invent_counts(self):
         bar = sample_bar()
         bar.zcode_data = {"windows": [{"tag": "5h", "used_percent": 4, "amount": 12000}]}
         text = self.menu_text(bar)
-        self.assertIn("5 小时额度：剩余 96%", text)
+        self.assertIn("GLM / ZCode · 剩余", text)
+        self.assertIn("5 小时 96%", text)
         self.assertNotIn("11,520", text)
         self.assertNotIn(" / 12,000", text)
 

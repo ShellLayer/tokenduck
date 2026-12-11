@@ -1,6 +1,7 @@
 """Account actions and palette regressions use synthetic quota data only."""
 
 import json
+import os
 from pathlib import Path
 import queue
 import subprocess
@@ -17,13 +18,23 @@ from test_tokenduck import bare_bar, User32
 class AccountActions(unittest.TestCase):
     def setUp(self):
         self.bar = bare_bar()
+        sandbox = self.enterContext(tempfile.TemporaryDirectory())
+        self.enterContext(patch.dict(os.environ, {"LOCALAPPDATA": sandbox, "CODEX_HOME": sandbox, "PATH": ""}))
+        self.enterContext(patch.object(app, "AUTH_PATH", str(Path(sandbox) / "auth.json")))
+        self.enterContext(patch.object(app, "subprocess"))
+        app.subprocess.TimeoutExpired = subprocess.TimeoutExpired
+        self.cli = app.subprocess.Popen
+        self.cli.side_effect = AssertionError("Unexpected process launch in an offline test")
+        self.enterContext(patch.object(app, "messagebox"))
+        self.enterContext(patch.object(app.shutil, "which", return_value=str(Path(sandbox) / "fixture.exe")))
         self.callbacks = queue.Queue()
         self.bar._post_ui = self.callbacks.put
         self.bar._save_cache = Mock()
         self.bar._data_updated = Mock()
 
     def finish(self):
-        self.callbacks.get(timeout=3)()
+        while self.bar._account_busy:
+            self.callbacks.get(timeout=3)()
         self.assertFalse(self.bar._account_busy)
 
     def test_verify_deduplicates_clicks_and_only_fetches_selected_service(self):
@@ -33,7 +44,7 @@ class AccountActions(unittest.TestCase):
             self.bar.verify_account("zcode")
             self.bar.verify_account("zcode")
             self.finish()
-        self.assertIs(self.bar.zcode_data, response)
+        self.assertEqual(self.bar.zcode_data, response)
         glm.assert_called_once_with()
         codex.assert_not_called()
         kimi.assert_not_called()
@@ -41,10 +52,10 @@ class AccountActions(unittest.TestCase):
 
     def test_login_only_verifies_codex_after_official_cli_succeeds(self):
         old = self.bar.data
-        with patch.object(app.os.path, "isfile", return_value=True), \
-             patch.object(app.subprocess, "run", side_effect=[
-                 Mock(returncode=1), subprocess.TimeoutExpired("codex", 600), Mock(returncode=0)]) as cli, \
-             patch.object(app, "fetch_usage", side_effect=RuntimeError("offline")) as fetch:
+        timeout = Mock()
+        timeout.wait.side_effect = [subprocess.TimeoutExpired("fixture", 600), 1]
+        self.cli.side_effect = [Mock(wait=Mock(return_value=1)), timeout, Mock(wait=Mock(return_value=0))]
+        with patch.object(app, "fetch_usage", side_effect=RuntimeError("offline")) as fetch:
             for expected in ("未完成", "超时"):
                 self.bar.connect_codex()
                 self.finish()
@@ -57,13 +68,50 @@ class AccountActions(unittest.TestCase):
         self.assertIsNone(self.bar.data)
         self.assertNotIn("codex", self.bar.last_success)
         self.assertEqual(self.bar.error, "offline")
-        self.assertEqual(cli.call_args.args[0][-1], "login")
+        timeout.kill.assert_called_once()
+        self.assertEqual(self.cli.call_args.args[0][-1], "login")
+
+    def test_existing_login_is_preserved_when_verifying_or_declining_relogin(self):
+        Path(app.AUTH_PATH).write_text("fixture", encoding="utf8")
+        self.bar.connect_codex()
+        self.cli.assert_not_called()
+        self.assertIn("官方客户端", self.bar._account_notices["codex"])
+        Path(app.AUTH_PATH).unlink()
+        app.messagebox.askokcancel.return_value = False
+        self.bar.connect_codex()
+        self.cli.assert_not_called()
+        self.assertFalse(self.bar._account_busy)
+
+    def test_cancel_only_stops_this_pending_login_and_reenables_verification(self):
+        done = threading.Event()
+        process = Mock()
+        process.poll.return_value = None
+        process.wait.side_effect = lambda timeout: done.wait(3) and 1
+        process.terminate.side_effect = done.set
+        self.cli.side_effect = [process]
+        old = self.bar.data
+        with patch.object(app, "fetch_usage") as fetch:
+            self.bar.connect_codex()
+            self.bar._cancel_codex_login()
+            self.bar._cancel_codex_login()
+            self.finish()
+            process.terminate.assert_called_once()
+            self.assertIsNone(self.bar._codex_login)
+            self.assertIs(self.bar.data, old)
+            self.assertIn("取消", self.bar._account_notices["codex"])
+            fetch.assert_not_called()
+            fetch.return_value = old
+            self.bar.verify_account("codex")
+            self.finish()
+            fetch.assert_called_once()
 
     def test_browser_permission_is_committed_after_success_and_preserves_other_settings(self):
         complete = threading.Event()
-        def connect(_allow):
+        def connect(_allow, *, commit):
             self.assertTrue(complete.wait(2))
-            return {"windows": [{"tag": "w", "used_percent": 2}]}
+            data = {"windows": [{"tag": "w", "used_percent": 2}]}
+            commit(data, lambda: None)
+            return data
         with patch.object(app, "connect_kimi_account", side_effect=connect), patch.object(app, "save_config") as save:
             self.bar.rebind_kimi(True)
             save.assert_not_called()
@@ -80,6 +128,11 @@ class AccountActions(unittest.TestCase):
             self.bar._change_key("zcode", "fixture", "zai", False)
         self.assertIs(self.bar.zcode_data, old)
         write.assert_not_called()
+
+    def test_unspecified_glm_site_sends_nothing(self):
+        with patch.object(app, "_fetch_zcode_monitor") as fetch, self.assertRaisesRegex(RuntimeError, "站点"):
+            self.bar._change_key("zcode", "fixture", "", False)
+        fetch.assert_not_called()
 
     def test_removing_key_and_failed_fallback_clears_old_account_quota(self):
         with patch.object(app.ACCOUNT_STORE, "update") as write, \

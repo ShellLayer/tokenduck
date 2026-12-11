@@ -180,11 +180,12 @@ class TaskbarCanvas:
         return left-1, y-height/2, left+width+1, y+height/2
 
     def configure(self, **options):
-        if "bg" in options:
+        if "bg" in options and self.bg != options["bg"]:
             self.bg = options["bg"]
             self._set_opacity()
-            if self._input_hwnd:
-                self.u.InvalidateRect(self._input_hwnd, None, False)
+            for hwnd in (self._input_hwnd, self.hwnd):
+                if hwnd and self._owned_window(hwnd):
+                    self.u.InvalidateRect(hwnd, None, False)
 
     def set_geometry(self, width, height, x, y):
         changed = self._geometry != (width, height, x, y)
@@ -287,14 +288,21 @@ class TaskbarCanvas:
 
     def commit(self):
         snapshot = []
+        fonts = {}
         for item in self._items.values():
             if item.get("state") == "hidden":
                 continue
             entry = dict(item, coords=tuple(item["coords"]))
             if item["kind"] == "text":
-                entry["font"], entry["linespace"] = self._font_info(item["font"])
+                key = id(item["font"])
+                if key not in fonts:
+                    fonts[key] = self._font_info(item["font"])
+                entry["font"], entry["linespace"] = fonts[key]
             snapshot.append(entry)
-        self._snapshot = tuple(snapshot)
+        snapshot = tuple(snapshot)
+        if snapshot == self._snapshot:
+            return
+        self._snapshot = snapshot
         if self._owned_window():
             self.u.InvalidateRect(self.hwnd, None, False)
 

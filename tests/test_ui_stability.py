@@ -69,6 +69,19 @@ class WindowInteractionTests(unittest.TestCase):
         self.bar.show_menu(Mock())
         self.bar._show_menu.assert_not_called()
 
+    def test_failed_startup_change_restores_actual_checkmark_without_changing_quota_errors(self):
+        self.bar.autostart_var = Mock()
+        for enabled, failure, existing in ((True, "write_autostart", None), (False, "os.remove", "原有额度错误")):
+            self.bar.error = existing
+            self.bar.autostart_var.get.return_value = enabled
+            with self.subTest(enabled=enabled), patch("tokenduck." + failure, side_effect=PermissionError()), \
+                    patch.object(self.bar, "autostart_enabled", return_value=not enabled), \
+                    patch.object(app.messagebox, "showerror") as prompt:
+                self.bar.toggle_autostart()
+                self.bar.autostart_var.set.assert_called_with(not enabled)
+                prompt.assert_called_once()
+                self.assertEqual(self.bar.error, existing)
+
     def test_unchanged_taskbar_geometry_is_not_reapplied_each_second(self):
         bar = bare_bar()
         bar.root.geometry = Mock()

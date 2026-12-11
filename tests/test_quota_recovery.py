@@ -53,7 +53,9 @@ class AccountHistoryTests(unittest.TestCase):
                 bar._account_window = Mock()
                 bar._account_status_vars = {p: Mock() for p in app._ACCOUNT_FIELDS}
                 bar._account_badges = {p: Mock() for p in app._ACCOUNT_FIELDS}
-                bar._account_buttons = dict.fromkeys(app._ACCOUNT_FIELDS, ())
+                bar._account_buttons = {p: (Mock(), Mock()) for p in app._ACCOUNT_FIELDS}
+                bar._account_notice_text = Mock()
+                bar._account_notices["codex"] = "上次切换失败"
                 data, saved = bar.data, bar.last_success["codex"]
                 with patch.object(app, "fetch_usage", side_effect=cls("test failure")):
                     bar._fetch_provider("codex")
@@ -65,6 +67,7 @@ class AccountHistoryTests(unittest.TestCase):
                 bar._update_account_status()
                 bar._account_badges["codex"].set.assert_called_with("已连接")
                 self.assertIn("上次异常", bar._account_status_vars["codex"].set.call_args.args[0])
+                self.assertIn("上次切换失败", bar._account_notice_text.set.call_args.args[0])
                 bar._forget_quota("codex")
                 self.assertNotIn("codex", bar.last_issues)
 

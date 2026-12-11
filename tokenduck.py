@@ -47,7 +47,7 @@ from quota_errors import (ISSUE_LABELS, QuotaAuthError, QuotaRateLimitError, Tem
 from quota_colors import (PalettePicker, SCHEMES, blend as _blend, contrast_text_color as _contrast_text_color,
                           quota_palette as _quota_palette, valid_custom)
 
-APP_VERSION = "0.5.1"
+APP_VERSION = "0.6.0"
 RESOURCE_DIR = os.path.dirname(os.path.abspath(__file__))
 APP_DIR = os.path.dirname(sys.executable) if getattr(sys, "frozen", False) else RESOURCE_DIR
 # 敏感数据（登录令牌）统一放 %APPDATA%，避免桌面目录被 OneDrive 等网盘同步上云
@@ -282,7 +282,7 @@ def _system_uses_light_theme():
 
 
 def _theme_palette(bg, fg):
-    return bg, fg, _blend(fg, bg, 0.55), _blend(fg, bg, 0.12)
+    return bg, fg, _blend(fg, bg, 0.35), _blend(bg, fg, 0.14)
 
 
 def detect_theme_colors(exclude_rect=None):
@@ -367,7 +367,7 @@ def _read_codex_login():
                     isinstance(tokens.get(key), str) and tokens[key].strip()
                     for key in ("access_token", "account_id")):
                 return tokens
-            failure = QuotaAuthError("未找到可读取订阅的 ChatGPT 登录，请点击“官方登录”")
+            failure = QuotaAuthError("请在 Codex 官方客户端登录 ChatGPT，再点“验证连接”")
         if attempt == 0:
             time.sleep(0.15)
     raise failure
@@ -704,7 +704,7 @@ def _num(x):
     try:
         n = float(x)
         return n if math.isfinite(n) else None
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
 
 
@@ -948,12 +948,15 @@ def _fetch_kimi_by_web(timeout=15):
         cred = _bind_kimi_web(timeout, expected_user)
 
 
-def connect_kimi_account(allow_browser=None, timeout=15):
+def connect_kimi_account(allow_browser=None, timeout=15, *, commit=None):
     """主动连接：先验证新账号额度，全部成功后才替换加密绑定。"""
     candidate = _bind_kimi_web(timeout, replace_account=True, persist=False,
                                allow_browser=allow_browser)
     data = _read_kimi_web_quota(candidate, timeout)
-    _save_kimi_web_cred(candidate)
+    if commit is None:
+        _save_kimi_web_cred(candidate)
+    else:
+        commit(data, lambda: _save_kimi_web_cred(candidate))
     return data
 
 
@@ -1432,7 +1435,10 @@ def fmt_countdown(reset_at):
 
 def fmt_countdown_short(reset_at, now=None):
     """精确到分钟：≤1h→45m，≤1d→2h30m，>1d→5d12h。"""
-    secs = max(0, int(reset_at - (time.time() if now is None else now)))
+    remaining = reset_at - (time.time() if now is None else now)
+    if 0 < remaining < 60:
+        return "<1m"
+    secs = max(0, int(remaining))
     d, secs = divmod(secs, 86400)
     h, secs = divmod(secs, 3600)
     m = secs // 60
@@ -1485,7 +1491,22 @@ def quota_timing(provider, window, mode="remaining", stale=False, now=None):
             caption = "当前未用" if mode == "used" else "余量已满"
             return state, caption + " · 消耗 5 小时后恢复", date_label
         return "滚动", "滚动恢复 · 暂无精确恢复时间", date_label
-    return "", reset_caption(reset, now), date_label
+    short = "待刷新" if reset is not None and reset > 0 else ""
+    return short, reset_caption(reset, now), date_label
+
+
+def _taskbar_windows(provider, data):
+    windows = _display_windows(provider, data)
+    short = next((w for w in windows if w["tag"] == "5h"), None)
+    weekly = next((w for w in windows if w["tag"] == "w"), None)
+    return [short, weekly] if short and weekly else windows[:2]
+
+
+def _taskbar_prefix(windows, window):
+    if len(windows) == 2 and windows[0]["tag"] == "5h" and windows[1]["tag"] == "w":
+        return ""
+    tag = window["tag"]
+    return ("周" if tag == "w" else str(tag)) + " "
 
 
 def _fmt_amount(n):
@@ -1540,13 +1561,72 @@ def _display_windows(provider, data):
     return valid
 
 
-_CACHE_FIELDS = {
-    "codex": ("plan_type", "rate_limit", "credits", "subscription_until"),
-    "kimi": ("windows", "level", "used_ratio", "amount", "amount_left",
-             "code_used_ratio", "reset_at", "source"),
-    "zcode": ("windows", "level", "plan_name", "until", "used", "limit",
-              "remaining", "used_percent", "reset_at"),
-}
+_ACCOUNT_FIELDS = {"codex": ("data", "error"), "kimi": ("kimi_data", "kimi_error"),
+                   "zcode": ("zcode_data", "zcode_error")}
+
+
+def _quota_fields(data, numbers=(), labels=(), flags=()):
+    """Project provider JSON onto the public fields used by the meter and cache."""
+    if not isinstance(data, dict):
+        raise ValueError("quota object expected")
+    clean = {}
+    for key in numbers:
+        if key in data:
+            value = data[key]
+            parsed = _num(value)
+            if value is not None and parsed is None:
+                raise ValueError("invalid quota number")
+            clean[key] = value if isinstance(value, int) else parsed
+    for key in labels:
+        if key in data:
+            value = data[key]
+            if value is not None and not isinstance(value, str):
+                if key != "level" or _num(value) is None:
+                    raise ValueError("invalid quota label")
+            clean[key] = value
+    for key in flags:
+        if key in data:
+            if data[key] is not None and not isinstance(data[key], bool):
+                raise ValueError("invalid quota flag")
+            clean[key] = data[key]
+    return clean
+
+
+def _public_quota(provider, data):
+    """Validate at both ingress points so one malformed provider cannot break other rows."""
+    if provider == "codex":
+        clean = _quota_fields(data, ("subscription_until",), ("plan_type",))
+        if not any(k in data for k in ("plan_type", "rate_limit", "credits")):
+            raise ValueError("unrecognized Codex quota")
+        if data.get("rate_limit") is not None:
+            limits = data["rate_limit"]
+            rates = _quota_fields(limits, flags=("allowed", "limit_reached"))
+            for key in ("primary_window", "secondary_window"):
+                if limits.get(key) is not None:
+                    rates[key] = _quota_fields(limits[key], ("used_percent", "reset_at", "limit_window_seconds"))
+            clean["rate_limit"] = rates
+        if data.get("credits") is not None:
+            clean["credits"] = _quota_fields(data["credits"], ("balance",), flags=("has_credits", "unlimited"))
+        return clean
+
+    if provider == "kimi":
+        clean = _quota_fields(data, ("used_ratio", "amount", "amount_left", "code_used_ratio", "reset_at"),
+                              ("level", "source"))
+        for key in ("used_ratio", "code_used_ratio"):
+            if clean.get(key) is not None and not math.isfinite(clean[key] * 100.0):
+                raise ValueError("invalid quota ratio")
+    else:
+        clean = _quota_fields(data, ("until", "used", "limit", "remaining", "used_percent", "reset_at"),
+                              ("level", "plan_name"))
+    if "windows" in data:
+        windows = data["windows"]
+        if not isinstance(windows, list):
+            raise ValueError("quota windows list expected")
+        clean["windows"] = [_quota_fields(w, ("used_percent", "reset_at", "secs", "amount",
+                                              "amount_left", "amount_used"), ("tag",)) for w in windows]
+    if not clean:
+        raise ValueError("unrecognized quota")
+    return clean
 
 
 def _public_issue(value):
@@ -1563,36 +1643,35 @@ def load_usage_cache():
     try:
         with open(CACHE_PATH, "r", encoding="utf-8") as f:
             raw = json.load(f)
-        entries = {}
-        for name in _CACHE_FIELDS:
-            entry = raw.get(name)
-            if not isinstance(entry, dict):
-                continue
-            saved_at = _num(entry.get("saved_at"))
-            data = entry.get("data")
-            if (saved_at is not None and 0 < saved_at <= time.time() + 60 and
-                    _display_windows(name, data)):
-                entries[name] = {"saved_at": saved_at, "data": data}
-            issue = _public_issue(entry.get("last_issue"))
-            if issue:
-                entries.setdefault(name, {})["last_issue"] = issue
-        return entries
-    except (OSError, ValueError, TypeError, AttributeError):
+    except (OSError, ValueError, RecursionError):
         return {}
+    return _public_cache_entries(raw)
 
 
-def save_usage_cache(entries):
-    # 仅保存需要显示的额度字段，不保存 access_token、refresh_token 或 API key。
+def _public_cache_entries(entries):
     safe = {}
-    for name, fields in _CACHE_FIELDS.items():
-        entry = entries.get(name) or {}
-        data = entry.get("data")
-        if isinstance(data, dict) and _num(entry.get("saved_at")) is not None:
-            safe[name] = {"saved_at": entry["saved_at"],
-                          "data": {k: data[k] for k in fields if k in data}}
+    if not isinstance(entries, dict):
+        return safe
+    for name in _ACCOUNT_FIELDS:
+        entry = entries.get(name)
+        if not isinstance(entry, dict):
+            continue
+        saved_at = _num(entry.get("saved_at"))
+        if saved_at is not None and 0 < saved_at <= time.time() + 60:
+            try:
+                data = _public_quota(name, entry.get("data"))
+            except (ValueError, OverflowError):
+                pass
+            else:
+                safe[name] = {"saved_at": saved_at, "data": data}
         issue = _public_issue(entry.get("last_issue"))
         if issue:
             safe.setdefault(name, {})["last_issue"] = issue
+    return safe
+
+
+def save_usage_cache(entries, *, required=False):
+    safe = _public_cache_entries(entries)
     tmp = CACHE_PATH + ".tmp"
     try:
         os.makedirs(DATA_DIR, exist_ok=True)
@@ -1600,7 +1679,9 @@ def save_usage_cache(entries):
             json.dump(safe, f, ensure_ascii=False, allow_nan=False)
         os.replace(tmp, CACHE_PATH)
     except (OSError, ValueError, TypeError) as e:
-        _dbg("保存额度缓存失败: %s" % e)
+        if required:
+            raise RuntimeError("无法更新本机额度缓存，请检查数据目录后重试") from e
+        _dbg("保存额度缓存失败: %s" % type(e).__name__)
     finally:
         try:
             os.remove(tmp)
@@ -1608,13 +1689,23 @@ def save_usage_cache(entries):
             pass
 
 
-_ACCOUNT_FIELDS = {"codex": ("data", "error"), "kimi": ("kimi_data", "kimi_error"),
-                   "zcode": ("zcode_data", "zcode_error")}
+_ACCOUNT_TITLES = {"codex": "Codex", "kimi": "Kimi", "zcode": "GLM / ZCode"}
 _LOGIN_HINTS = {
-    "codex": "已有 ChatGPT 登录可直接验证。换号时点击“官方登录”。",
-    "kimi": "先在 Kimi 桌面端登录目标账号，再点击“连接 / 切换”。",
+    "codex": "已有 ChatGPT 登录可直接验证。首次登录可选“连接方式 → 官方登录”。",
+    "kimi": "登录 Kimi 桌面端后，可选“连接方式 → 连接 / 切换”。",
     "zcode": "先在 ZCode 登录套餐账号，再点击“验证连接”，也可使用套餐 key。",
 }
+
+
+def _subscription_plan(provider, data):
+    if not isinstance(data, dict):
+        return ""
+    plan = (data.get("plan_type") if provider == "codex" else data.get("level")
+            if provider == "kimi" else data.get("plan_name") or data.get("level"))
+    if not isinstance(plan, (str, int)) or isinstance(plan, bool) or not plan:
+        return ""
+    text = " ".join(str(plan).split())
+    return "ChatGPT " + text.replace("_", " ").title() if provider == "codex" else text
 
 
 def desktop_login_link(provider):
@@ -1636,77 +1727,24 @@ def open_accounts_at_start(arguments, last_success):
     return "--accounts" in arguments or ("--background" not in arguments and not last_success)
 
 
-class TokenDuck:
-    def __init__(self, cfg, hidden=False):
-        self.cfg = cfg
-        self.stop_event = threading.Event()
-        self.fetch_lock = threading.Lock()
-        cached = {} if hidden else load_usage_cache()
-        self.data = cached.get("codex", {}).get("data")
-        self.error = "上次记录，等待刷新" if self.data else None
-        self.kimi_data = cached.get("kimi", {}).get("data")
-        self.kimi_error = "上次记录，等待刷新" if self.kimi_data else None
-        self.zcode_data = cached.get("zcode", {}).get("data")
-        self.zcode_error = "上次记录，等待刷新" if self.zcode_data else None
-        self.last_success = {name: entry["saved_at"] for name, entry in cached.items() if "saved_at" in entry}
-        self.last_issues = {name: entry["last_issue"] for name, entry in cached.items() if "last_issue" in entry}
-        self.last_refresh = None
-        self.width = 120
-        self._menu_active = False
-        self._anchor_geometry = None
+class QuotaMeter:
+    """Shared typography, quota windows and drawing for the taskbar and settings sample."""
+
+    def _init_meter(self):
         self._font_layout_key = None
-        self._render_pending = False
-        self._ui_queue = queue.SimpleQueue()
-        self.screen_x = 0
-        self.screen_y = 0
-        self.tb_h = 48                # 最近一次探测到的任务栏高（anchor 里更新）
-
-        self.root = tk.Tk()
-        self.root.withdraw()
-        self.root.title("TokenDuck")
-        self._account_window = None
-        self._settings_window = None
-        self._account_status_vars = {}
-        self._account_busy = {}
-        self._account_notices = {}
-        self._account_sources = {}
-        icon = os.path.join(RESOURCE_DIR, "assets", "tokenduck.ico")
-        if os.path.isfile(icon):
-            self.root.iconbitmap(icon)
-        self.root.overrideredirect(True)
-        self.root.attributes("-toolwindow", True)
-        self.root.attributes("-topmost", True)
-        self.root.attributes("-alpha", 0.0)
-        self.root.geometry("1x1+0+0")
-        self.root.report_callback_exception = self._tk_exception  # 回调异常兜底
-        auto_bg, auto_fg, _, _ = detect_theme_colors()
-        # 默认透明背景：色键 = 采样到的任务栏色，文字抗锯齿恰好融入任务栏；
-        # config 里设 background 则为纯色卡片模式
-        self.transparent = not self.cfg["background"]
-        self.bg, self.fg, self.muted_color, self.track_color = \
-            self._resolve_theme(auto_bg, auto_fg)
-        self.root.configure(bg=self.bg)
-        if self.transparent:
-            self.root.attributes("-transparentcolor", self.bg)
-
         size = int(self.cfg["font_size"])
         self.font = tkfont.Font(family="Microsoft YaHei UI", size=size,
                                 weight="bold")           # 数据行
         self.font_top = tkfont.Font(family="Microsoft YaHei UI",
                                     size=max(6, size - 1))  # 标签行
-        self.seg_remains = [[], [], []]  # 各行各窗口的余量，与文字中窗口顺序一致
         self.chip_color = self._chip_color()
-        self.canvas = TaskbarCanvas(self.root, bg=self.bg, transparent=self.transparent, hidden=hidden,
-                                    capture_background=self.transparent and not self.cfg.get("chip", False))
-        self.canvas.pack(fill="both", expand=True)
         if self.transparent and self.cfg.get("chip", False):
             self.chip = self.canvas.create_polygon(
                 _rr_points(1, 1, 10, 10, 7), smooth=True, splinesteps=36,
                 fill=self.chip_color, outline="")
         else:
             self.chip = None
-        # 每行三件套：标签 | 信息文字（数字%+倒计时，条上方） | 矮进度条（条下方）
-        # 信息文字与条【上下叠放】：每窗口一个信息槽，文字在槽顶、条在槽底
+        # Each row has a provider label, an empty-state placeholder and a stale-reading hint.
         self.row_items = []
         for _ in range(3):
             label = self.canvas.create_text(5, 0, anchor="w",
@@ -1714,10 +1752,9 @@ class TokenDuck:
                                             font=self.font_top, text="")
             main = self.canvas.create_text(5, 0, anchor="w",
                                            fill=self.fg, font=self.font, text="")
-            timer = self.canvas.create_text(0, 0, anchor="e",
-                                            fill=self.muted_color,
-                                            font=self.font_top, text="")
-            self.row_items.append((label, main, timer))
+            stale = self.canvas.create_text(0, 0, anchor="w", fill=self.muted_color,
+                                            font=self.font_top, text="上次", state="hidden")
+            self.row_items.append((label, main, stale))
         # 每窗口一个信息文字（%+倒计时，7pt 紧凑字）+ 对应矮条；后建的在 z 序上层
         colors = self._provider_palette()["providers"]
         self.bars = []
@@ -1733,8 +1770,7 @@ class TokenDuck:
         self.seg_timers = []           # 每窗口的倒计时文字
         self.font_seg = tkfont.Font(family="Microsoft YaHei UI", size=self.cfg.get("data_font_size", 8),
                                     weight="bold")
-        self.font_cd = tkfont.Font(family="Microsoft YaHei UI", size=self.cfg.get("data_font_size", 8),
-                                   weight="bold")
+        self.font_cd = tkfont.Font(family="Microsoft YaHei UI", size=self.cfg.get("data_font_size", 8))
         for _ in range(3):
             pct = [self.canvas.create_text(0, 0, anchor="w",
                                            fill=self.fg, font=self.font_seg,
@@ -1747,116 +1783,6 @@ class TokenDuck:
                   for _ in range(2)]
             self.seg_texts.append(pct)
             self.seg_timers.append(cd)
-
-        self.canvas.bind("<ButtonRelease-3>", self.show_menu)  # 松开才弹，避免同一次点击的释放误选菜单项
-        self.canvas.bind("<<OpenSettings>>", lambda _event: self.show_account_settings())
-        self.canvas.bind("<<HostReady>>", lambda _event: self._host_ready())
-        self.canvas.bind("<<NativeError>>", lambda event: _dbg("原生绘制异常: "+str(event.x_root), force=True))
-
-        self.menu = tk.Menu(self.root, tearoff=0)
-        self.menu.configure(disabledforeground=self.menu.cget("foreground"))
-        self._menu_detail_count = 0
-        self.menu.add_command(label="立即刷新", command=self.refresh_now)
-        self.menu.add_command(label="账户与登录…", command=self.show_account_settings)
-        self.menu.add_command(label="显示与刷新设置…", command=self.show_display_settings)
-        self.menu.add_separator()
-        self.autostart_var = tk.BooleanVar(value=self.autostart_enabled())
-        self.menu.add_checkbutton(label="开机启动", variable=self.autostart_var,
-                                command=self.toggle_autostart)
-        self.menu.add_separator()
-        self.menu.add_command(label="关于 TokenDuck…", command=self.show_about)
-        self.menu.add_command(label="退出", command=self.quit)
-
-        self.root.update()
-        make_passive_window(self.root)
-        self.render()
-        if not hidden:
-            self.root.deiconify()
-
-    @staticmethod
-    def _tk_exception(exc, val, tb):
-        """tkinter 回调异常兜底：写调试日志而非静默闪退。"""
-        import traceback
-        _dbg("tkinter 回调异常: %s\n%s" % (exc, "".join(
-            traceback.format_exception(exc, val, tb))), force=True)
-
-    # ---------- 数据 ----------
-
-    def _accept_quota(self, provider, data, *, new_connection=False):
-        data_field, error_field = _ACCOUNT_FIELDS[provider]
-        setattr(self, data_field, data)
-        setattr(self, error_field, None)
-        self.last_success[provider] = time.time()
-        if new_connection:
-            self.last_issues.pop(provider, None)
-
-    def _fetch_provider(self, provider):
-        fetch = {"codex": fetch_usage, "kimi": fetch_kimi_quota, "zcode": fetch_zcode_quota}[provider]
-        try:
-            self._accept_quota(provider, fetch())
-        except Exception as exc:
-            message = str(exc) if isinstance(exc, RuntimeError) else "读取失败，请稍后重试（%s）" % type(exc).__name__
-            setattr(self, _ACCOUNT_FIELDS[provider][1], message)
-            self.last_issues[provider] = {"kind": issue_kind(exc), "at": time.time()}
-            _dbg("%s 获取失败: %s" % (provider, type(exc).__name__))
-
-    def fetch_once(self):
-        if not self.fetch_lock.acquire(blocking=False):
-            return
-        try:
-            # 三家各自隔离错误、并行拉取（各自 15s 超时，串行最坏要 45s+）
-            threads = [threading.Thread(target=self._fetch_provider, args=(p,), daemon=True) for p in _ACCOUNT_FIELDS]
-            for t in threads:
-                t.start()
-            for t in threads:
-                t.join()
-            self.last_refresh = datetime.now()
-            self._save_cache()
-        finally:
-            self.fetch_lock.release()
-        try:
-            self._post_ui(self._data_updated)
-        except RuntimeError:
-            pass
-
-    def refresh_now(self):
-        threading.Thread(target=self.fetch_once, daemon=True).start()
-
-    def _forget_quota(self, provider):
-        setattr(self, _ACCOUNT_FIELDS[provider][0], None)
-        self.last_success.pop(provider, None)
-        self.last_issues.pop(provider, None)
-
-    def _check_one(self, provider, *, new_login=False):
-        with self.fetch_lock:
-            if new_login:
-                self._forget_quota(provider)
-            self._fetch_provider(provider)
-            self._save_cache()
-
-    def _data_updated(self):
-        self._update_account_status()
-        self._load_account_sources()
-        self.render()
-
-    def _save_cache(self):
-        save_usage_cache({name: {"data": data, "saved_at": self.last_success.get(name),
-                                 "last_issue": self.last_issues.get(name)}
-                          for name, data in (("codex", self.data),
-                                             ("kimi", self.kimi_data),
-                                             ("zcode", self.zcode_data))})
-
-    def poll_loop(self):
-        while not self.stop_event.is_set():
-            self.fetch_once()
-            started = time.monotonic()
-            while not self.stop_event.is_set():
-                remaining = max(1, int(self.cfg["interval_minutes"])) * 60 - (time.monotonic() - started)
-                if remaining <= 0:
-                    break
-                self.stop_event.wait(min(1, remaining))
-
-    # ---------- 显示 ----------
 
     def quota_display(self):
         mode = getattr(self, "cfg", {}).get("quota_display", "remaining")
@@ -1881,8 +1807,9 @@ class TokenDuck:
                     continue
                 parts.append("%s%s" % (w["tag"], quota_percent(pct, self.quota_display())))
                 rems.append(100 - pct)
-                if w.get("reset_at"):
-                    resets.append(w["reset_at"])
+                reset = _num(w.get("reset_at"))
+                if reset is not None and reset > 0:
+                    resets.append(reset)
             if not parts:
                 return None, None, None
             return (" ".join(parts), min(rems), min(resets) if resets else None)
@@ -1924,6 +1851,444 @@ class TokenDuck:
                      self.zcode_error, zcode_rem, zcode_reset))
         return rows
 
+    def _draw_meter(self):
+        self._apply_font_size()
+        palette = self._provider_palette()
+        for (label_item, main_item, _), row in zip(self.row_items, self.bar_rows()):
+            label, _, reached, error, _, _ = row
+            self.canvas.itemconfig(label_item, text=label + ("*" if error else ""),
+                                   fill=palette["critical"] if reached and not error else self.muted_color)
+            self.canvas.itemconfig(main_item, text="--", fill=self.muted_color if error else self.fg)
+
+        self.seg_windows = [_taskbar_windows(name, data) for name, data in
+                            (("codex", self.data), ("kimi", self.kimi_data), ("zcode", self.zcode_data))]
+        self.seg_resets = [[w.get("reset_at") for w in wins] or [None] for wins in self.seg_windows]
+        self._measure_rows()
+
+    def _measure_rows(self):
+        # Reserve the stale mark so that a refresh failure never shifts the columns.
+        self.label_w = max(self.font_top.measure(label) for label in ("codex*", "kimi*", "zcode*"))
+        timer_w = max(self.font_cd.measure(text) for text in ("23h59m", "31d23h", "待刷新", "<1m"))
+        self.seg_w = max(70, self.font_seg.measure("100%") + timer_w + 6)
+        now = time.time()
+        for windows in self.seg_windows:
+            for window in windows:
+                value_w = self.font_seg.measure(_taskbar_prefix(windows, window) + "100%")
+                # Unusual long reset periods still have to fit when the displayed hour changes.
+                stamp = _num(window.get("reset_at"))
+                days = int((stamp - now) / 86400) if stamp is not None and stamp > now else 0
+                time_w = max(timer_w, self.font_cd.measure(f"{days}d23h")) if days >= 100 else timer_w
+                needed = value_w + time_w + 6
+                if len(windows) == 1:
+                    needed = math.ceil((needed - 3) / 2)
+                self.seg_w = max(self.seg_w, needed)
+        self.bars_zone = 2 * self.seg_w + 3
+        self.width = 5 + self.label_w + 4 + self.bars_zone + 3
+
+    def _apply_font_size(self):
+        """Fit the data and its progress line to the taskbar height, up to the selected font size."""
+        key = (self.tb_h, len(self.row_items), self.cfg["font_size"],
+               self.cfg.get("data_font_size", 8), float(self.root.tk.call("tk", "scaling")))
+        if key == self._font_layout_key:
+            return False
+        row_h = self.tb_h / len(self.row_items)
+        for size in range(int(self.cfg["font_size"]), 5, -1):
+            if self.font.cget("size") != size:
+                self.font.configure(size=size)
+                self.font_top.configure(size=max(6, size - 1))
+            if self.font.metrics("linespace") <= row_h:
+                break
+        for size in range(int(self.cfg.get("data_font_size", 8)), 5, -1):
+            if self.font_seg.cget("size") != size:
+                self.font_seg.configure(size=size)
+            if self.font_cd.cget("size") != size:
+                self.font_cd.configure(size=size)
+            line_height = max(self.font_seg.metrics("linespace"), self.font_cd.metrics("linespace"))
+            if self._bar_height(row_h, line_height) == 2:
+                break
+        self._font_layout_key = key
+        return True
+
+    @staticmethod
+    def _bar_height(row_height, line_height):
+        # The font's line box includes a few blank pixels below the glyphs.
+        return 2 if line_height - 3 + 2 <= row_height else 1
+
+    def _layout_rows(self, tb_h):
+        """Draw the three quota rows; native embedding and the settings preview share this layout."""
+        if self.chip is not None:
+            self.canvas.coords(self.chip, *_rr_points(1, 1, self.width - 1, tb_h - 1, 7))
+        if not hasattr(self, "seg_windows"):
+            return
+        row_h = tb_h / len(self.row_items)
+        linespace = max(self.font_seg.metrics("linespace"), self.font_cd.metrics("linespace"))
+        bar_h = self._bar_height(row_h, linespace)
+        zone_x = 5 + self.label_w + 4
+        mode = self.quota_display()
+        palette = self._provider_palette()
+        now = time.time()
+        for i, (provider, error) in enumerate((("codex", self.error), ("kimi", self.kimi_error),
+                                               ("zcode", self.zcode_error))):
+            windows = self.seg_windows[i]
+            label_item, main_item, stale_item = self.row_items[i]
+            center = (i + 0.5) * row_h
+            self.canvas.coords(label_item, 5, center)
+            self.canvas.coords(main_item, zone_x, center)
+            self.canvas.itemconfig(main_item, state="hidden" if windows else "normal")
+            slot_w = self.bars_zone if len(windows) == 1 else self.seg_w
+            y_text = center - bar_h / 2 - 0.5
+            self.canvas.itemconfig(stale_item, state="hidden")
+            bottom = round((i + 1) * row_h)
+            for j, (track, bar) in enumerate(self.bars[i]):
+                pct, timer = self.seg_texts[i][j], self.seg_timers[i][j]
+                if j >= len(windows):
+                    self.canvas.coords(track, 0, 0, 0, 0)
+                    self.canvas.coords(bar, 0, 0, 0, 0)
+                    self.canvas.itemconfig(pct, state="hidden")
+                    self.canvas.itemconfig(timer, state="hidden")
+                    continue
+                window = windows[j]
+                used = window["used_percent"]
+                rem = max(0, min(100, 100 - used))
+                value = quota_percent(used, mode)
+                ink = self.muted_color if error else self._remain_color(rem, i, palette)
+                value_ink = ink if error or rem <= 25 else self.fg
+                left = zone_x + (self.seg_w + 3) * j
+                right = left + slot_w
+                self.canvas.coords(pct, left, y_text)
+                value_text = _taskbar_prefix(windows, window) + f"{value}%"
+                self.canvas.itemconfig(pct, text=value_text, state="normal", fill=value_ink)
+                timing = quota_timing(provider, window, mode, bool(error), now)[0]
+                if error and len(windows) == 1:
+                    hint_x = left + self.font_seg.measure(value_text) + 5
+                    if hint_x + self.font_top.measure("上次") + 5 <= right - self.font_cd.measure(timing):
+                        self.canvas.coords(stale_item, hint_x, y_text)
+                        self.canvas.itemconfig(stale_item, state="normal", fill=self.muted_color)
+                self.canvas.coords(timer, right, y_text)
+                self.canvas.itemconfig(timer, text=timing, state="normal" if timing else "hidden",
+                                       fill=self.muted_color)
+                fill_w = max(2, round(slot_w * value / 100)) if value else 0
+                self.canvas.coords(track, left, bottom - bar_h, right, bottom)
+                self.canvas.coords(bar, left, bottom - bar_h, left + fill_w, bottom)
+                self.canvas.itemconfig(bar, fill=ink)
+        if hasattr(self.canvas, "commit"):
+            self.canvas.commit()
+
+    @staticmethod
+    def _remain_color(rem, provider, palette):
+        if rem <= 10:
+            return palette["critical"]
+        if rem <= 25:
+            return palette["warning"]
+        return palette["providers"][provider]
+
+    def _chip_color(self):
+        """垫层色：任务栏色混入少量文字色，近似透明但整块可点击。"""
+        return _blend(self.bg, self.fg, 0.09)
+
+
+class MeterPreview(QuotaMeter):
+    """Draw an isolated sample at the current taskbar's actual height and DPI."""
+
+    def __init__(self, parent, app, caption):
+        self.root = app.root
+        self.cfg = dict(app.cfg)
+        self.bg, self.fg = app.bg, app.fg
+        self.track_color, self.muted_color = app.track_color, app.muted_color
+        self.transparent = app.transparent
+        self.tb_h = app.tb_h
+        self.caption = caption
+        preview_width = max(tkfont.nametofont("TkDefaultFont").measure("额") * 32,
+                            round(parent.winfo_fpixels("3.25i")))
+        self.strip = tk.Frame(parent, background=self.bg, height=self.tb_h + 12, width=preview_width)
+        self.canvas = tk.Canvas(self.strip, bg=self.bg, highlightthickness=0, borderwidth=0)
+        self._init_meter()
+        self.error = self.kimi_error = self.zcode_error = None
+        now = time.time()
+        self.data = {"rate_limit": {"primary_window": {
+            "used_percent": 18, "limit_window_seconds": 604800, "reset_at": now + 267000}}}
+        self.kimi_data = {"windows": [{"tag": "5h", "used_percent": 4, "reset_at": now + 16500},
+                                      {"tag": "w", "used_percent": 26, "reset_at": now + 435700}]}
+        self.zcode_data = {"windows": [{"tag": "5h", "used_percent": 21},
+                                       {"tag": "w", "used_percent": 37, "reset_at": now + 374700}]}
+        self.tray = tk.Label(self.strip, text="12:00", bg=self.bg, fg=self.fg, padx=8)
+        self.tray.place(relx=1, rely=0.5, anchor="e")
+        self.strip.bind("<Configure>", self._position)
+
+    def update(self, **changes):
+        self.cfg.update(changes)
+        self._draw_meter()
+        self._layout_rows(self.tb_h)
+        self._position()
+
+    def _position(self, event=None):
+        strip_width = event.width if event else self.strip.winfo_width()
+        if strip_width <= 1:
+            strip_width = self.strip.winfo_reqwidth()
+        edge = strip_width - self.tray.winfo_reqwidth()
+        x = edge - self.cfg["offset_x"] - self.width
+        # Keep the sample visible even for offsets wider than this preview strip.
+        visible_x = max(0, min(x, edge - self.width))
+        self.canvas.place(x=visible_x, rely=0.5, anchor="w", width=self.width, height=self.tb_h)
+        size = self.font_seg.cget("size")
+        note = " · 间距超出预览" if visible_x != x else ""
+        self.caption.configure(text=f"示例数据 · 实际 {size} pt{note}")
+
+
+class TokenDuck(QuotaMeter):
+    def __init__(self, cfg, hidden=False):
+        self.cfg = cfg
+        self.stop_event = threading.Event()
+        self._init_refresh_state()
+        cached = {} if hidden else load_usage_cache()
+        self.data = cached.get("codex", {}).get("data")
+        self.error = "上次记录，等待刷新" if self.data else None
+        self.kimi_data = cached.get("kimi", {}).get("data")
+        self.kimi_error = "上次记录，等待刷新" if self.kimi_data else None
+        self.zcode_data = cached.get("zcode", {}).get("data")
+        self.zcode_error = "上次记录，等待刷新" if self.zcode_data else None
+        self.last_success = {name: entry["saved_at"] for name, entry in cached.items() if "saved_at" in entry}
+        self.last_issues = {name: entry["last_issue"] for name, entry in cached.items() if "last_issue" in entry}
+        self.width = 120
+        self._menu_active = False
+        self._anchor_geometry = None
+        self._render_pending = False
+        self._ui_queue = queue.SimpleQueue()
+        self.screen_x = 0
+        self.screen_y = 0
+        self.tb_h = 48                # 最近一次探测到的任务栏高（anchor 里更新）
+
+        self.root = tk.Tk()
+        self.root.withdraw()
+        self.root.title("TokenDuck")
+        self._account_window = None
+        self._settings_window = None
+        self._account_status_vars = {}
+        self._account_busy = {}
+        self._account_callbacks = {}
+        self._account_notices = {}
+        self._account_sources = {}
+        self._source_ticket = None
+        self._codex_login = None
+        icon = os.path.join(RESOURCE_DIR, "assets", "tokenduck.ico")
+        if os.path.isfile(icon):
+            self.root.iconbitmap(icon)
+        self.root.overrideredirect(True)
+        self.root.attributes("-toolwindow", True)
+        self.root.attributes("-topmost", True)
+        self.root.attributes("-alpha", 0.0)
+        self.root.geometry("1x1+0+0")
+        self.root.report_callback_exception = self._tk_exception  # 回调异常兜底
+        auto_bg, auto_fg, _, _ = detect_theme_colors()
+        # 默认透明背景：色键 = 采样到的任务栏色，文字抗锯齿恰好融入任务栏；
+        # config 里设 background 则为纯色卡片模式
+        self.transparent = not self.cfg["background"]
+        self.bg, self.fg, self.muted_color, self.track_color = \
+            self._resolve_theme(auto_bg, auto_fg)
+        self.root.configure(bg=self.bg)
+        if self.transparent:
+            self.root.attributes("-transparentcolor", self.bg)
+
+        self.canvas = TaskbarCanvas(self.root, bg=self.bg, transparent=self.transparent, hidden=hidden,
+                                    capture_background=self.transparent and not self.cfg.get("chip", False))
+        self.canvas.pack(fill="both", expand=True)
+        self._init_meter()
+
+        self.canvas.bind("<ButtonRelease-3>", self.show_menu)  # 松开才弹，避免同一次点击的释放误选菜单项
+        self.canvas.bind("<<OpenSettings>>", lambda _event: self.show_account_settings())
+        self.canvas.bind("<<HostReady>>", lambda _event: self._host_ready())
+        self.canvas.bind("<<NativeError>>", lambda event: _dbg("原生绘制异常: "+str(event.x_root), force=True))
+
+        self.menu = tk.Menu(self.root, tearoff=0)
+        self.menu.configure(disabledforeground=self.menu.cget("foreground"))
+        self._menu_detail_count = 0
+        self.menu.add_command(label="立即刷新", command=self.refresh_now)
+        self.menu.add_command(label="账户与登录…", command=self.show_account_settings)
+        self.menu.add_command(label="显示与刷新设置…", command=self.show_display_settings)
+        self.menu.add_separator()
+        self.autostart_var = tk.BooleanVar(value=self.autostart_enabled())
+        self.menu.add_checkbutton(label="开机启动", variable=self.autostart_var,
+                                command=self.toggle_autostart)
+        self.menu.add_separator()
+        self.menu.add_command(label="关于 TokenDuck…", command=self.show_about)
+        self.menu.add_command(label="退出", command=self.quit)
+
+        self.root.update()
+        make_passive_window(self.root)
+        self.render()
+        if not hidden:
+            self.root.deiconify()
+
+    @staticmethod
+    def _tk_exception(exc, val, tb):
+        """tkinter 回调异常兜底：写调试日志而非静默闪退。"""
+        import traceback
+        _dbg("tkinter 回调异常: %s\n%s" % (exc, "".join(
+            traceback.format_exception(exc, val, tb))), force=True)
+
+    # ---------- 数据 ----------
+
+    def _init_refresh_state(self):
+        self._provider_locks = {p: threading.Lock() for p in _ACCOUNT_FIELDS}
+        self._refresh_lock = threading.Lock()
+        self._refresh_workers = {}
+        self._refresh_pending = set()
+        self._state_lock = threading.Lock()
+        self._reset_checks = {}
+        self._cache_lock = threading.RLock()
+
+    def _accept_quota(self, provider, data, *, new_connection=False):
+        data_field, error_field = _ACCOUNT_FIELDS[provider]
+        now = time.time()
+        resets = [_num(w.get("reset_at")) for w in _display_windows(provider, data)]
+        if provider == "kimi":
+            resets.append(_num(data.get("reset_at")))
+        next_reset = min((t for t in resets if t and t > now), default=None)
+        with self._state_lock:
+            setattr(self, data_field, data)
+            setattr(self, error_field, None)
+            self.last_success[provider] = now
+            if next_reset is not None:
+                self._reset_checks[provider] = next_reset
+            else:
+                self._reset_checks.pop(provider, None)
+            if new_connection:
+                self.last_issues.pop(provider, None)
+
+    def _fetch_provider(self, provider):
+        fetch = {"codex": fetch_usage, "kimi": fetch_kimi_quota, "zcode": fetch_zcode_quota}[provider]
+        try:
+            data = fetch()
+            try:
+                data = _public_quota(provider, data)
+            except (ValueError, OverflowError) as exc:
+                raise RuntimeError("额度数据格式异常，请稍后刷新") from exc
+            self._accept_quota(provider, data)
+        except Exception as exc:
+            message = str(exc) if isinstance(exc, RuntimeError) else "读取失败，请稍后重试（%s）" % type(exc).__name__
+            kind = issue_kind(exc)
+            with self._state_lock:
+                setattr(self, _ACCOUNT_FIELDS[provider][1], message)
+                self.last_issues[provider] = {"kind": kind, "at": time.time()}
+                self._reset_checks.pop(provider, None)
+            _dbg("%s 获取失败: %s" % (provider, type(exc).__name__))
+            return kind
+
+    def _schedule_refresh(self, providers=_ACCOUNT_FIELDS):
+        """Share one worker per provider, with at most one outstanding follow-up."""
+        with self._refresh_lock:
+            if self.stop_event.is_set():
+                return ()
+            for provider in providers:
+                if provider in self._refresh_workers:
+                    self._refresh_pending.add(provider)
+                    continue
+                worker = threading.Thread(target=self._refresh_worker, args=(provider,), daemon=True)
+                worker.start()
+                self._refresh_workers[provider] = worker
+            return tuple(self._refresh_workers.values())
+
+    def _refresh_worker(self, provider):
+        while True:
+            outcome = None
+            try:
+                with self._provider_locks[provider]:
+                    # Requests made while waiting for a credential operation share the next read.
+                    with self._refresh_lock:
+                        self._refresh_pending.discard(provider)
+                    if not self.stop_event.is_set():
+                        outcome = self._fetch_provider(provider)
+                        self._save_cache()
+                self._post_ui(self._data_updated)
+            except Exception as exc:
+                _dbg("%s 刷新任务异常: %s" % (provider, type(exc).__name__), force=True)
+            with self._refresh_lock:
+                if self.stop_event.is_set() or provider not in self._refresh_pending or outcome in ("auth", "rate"):
+                    self._refresh_pending.discard(provider)
+                    del self._refresh_workers[provider]
+                    return
+
+    def fetch_once(self):
+        """Synchronous entry point. The regular timer and UI use nonblocking scheduling."""
+        for worker in self._schedule_refresh():
+            worker.join()
+
+    def refresh_now(self):
+        self._schedule_refresh()
+
+    def _forget_quota(self, provider):
+        with self._state_lock:
+            data_field, error_field = _ACCOUNT_FIELDS[provider]
+            setattr(self, data_field, None)
+            setattr(self, error_field, None)
+            self.last_success.pop(provider, None)
+            self.last_issues.pop(provider, None)
+            self._reset_checks.pop(provider, None)
+
+    def _check_one(self, provider, *, new_login=False):
+        with self._provider_locks[provider]:
+            if new_login:
+                self._forget_quota(provider)
+                self._save_cache(required=True)
+            self._fetch_provider(provider)
+            self._save_cache()
+
+    def _data_updated(self):
+        self._update_account_status()
+        self.render()
+
+    def _save_cache(self, *, exclude=None, required=False):
+        # Serialize snapshot and replacement in the same order. No network or disk I/O under the state lock.
+        with self._cache_lock:
+            with self._state_lock:
+                entries = {p: {"data": getattr(self, fields[0]), "saved_at": self.last_success.get(p),
+                               "last_issue": self.last_issues.get(p)}
+                           for p, fields in _ACCOUNT_FIELDS.items() if p != exclude}
+            save_usage_cache(entries, required=required)
+
+    def _commit_connection(self, provider, data, persist):
+        """Invalidate the previous disk snapshot before changing a verified credential."""
+        if data is not None:
+            try:
+                data = _public_quota(provider, data)
+            except (ValueError, OverflowError) as exc:
+                raise RuntimeError("套餐额度数据格式异常") from exc
+        with self._cache_lock:
+            # Keep another provider's concurrent write from restoring this account in between.
+            self._save_cache(exclude=provider, required=True)
+            try:
+                persist()
+            except Exception:
+                self._save_cache()  # The old credential is still active.
+                raise
+            if data is None:
+                self._forget_quota(provider)
+            else:
+                self._accept_quota(provider, data, new_connection=True)
+                self._save_cache()
+
+    def _check_resets(self, now):
+        # Consume the deadline once. A provider may keep returning the elapsed timestamp.
+        with self._state_lock:
+            due = [p for p, reset in self._reset_checks.items() if reset <= now]
+            for provider in due:
+                del self._reset_checks[provider]
+        if due:
+            self._schedule_refresh(due)
+
+    def poll_loop(self):
+        while not self.stop_event.is_set():
+            self.refresh_now()
+            started = time.monotonic()
+            while not self.stop_event.is_set():
+                remaining = max(1, int(self.cfg["interval_minutes"])) * 60 - (time.monotonic() - started)
+                if remaining <= 0:
+                    break
+                self._check_resets(time.time())
+                self.stop_event.wait(min(1, remaining))
+
+    # ---------- 显示 ----------
+
     def subscription_sections(self, now=None):
         """只提取订阅详情需要的显示字段，不复制登录数据。"""
         now = time.time() if now is None else now
@@ -1941,10 +2306,7 @@ class TokenDuck:
             if monthly is not None and not any(w["tag"] == "月" for w in windows):
                 windows.append({"tag": "月", "used_percent": monthly * 100,
                                 "reset_at": data.get("reset_at")})
-            plan = (data.get("plan_type") if provider == "codex" else data.get("level")
-                    if provider == "kimi" else data.get("plan_name") or data.get("level")) or ""
-            if provider == "codex" and plan:
-                plan = "ChatGPT " + str(plan).replace("_", " ").title()
+            plan = _subscription_plan(provider, data)
             rows, notes = [], []
             for win in windows:
                 _, timing, date_label = quota_timing(provider, win, mode, bool(error), now)
@@ -2018,82 +2380,11 @@ class TokenDuck:
             self._render_pending = True
             return
         self._render_pending = False
-        self._apply_font_size()   # 先定字号再量宽，保证与 anchor 布局一致
-        rows = self.bar_rows()
-        label_w = max(self.font_top.measure(l + ("*" if err else ""))
-                      for l, _, _, err, _, _ in rows) + 4
-        self.label_w = label_w
-        main_w = 0
-        for (label_item, main_item, timer_item), (label, main, reached, err, rem, reset_at) in zip(self.row_items, rows):
-            if err:
-                fill = self.muted_color  # 获取失败：旧数据置灰，避免把过期数字当实时
-            elif reached:
-                fill = "#ff5555"        # 达上限：红
-            else:
-                fill = self.fg
-            self.canvas.itemconfig(label_item, text=label + ("*" if err else ""),
-                                   fill=fill if reached and not err else self.muted_color)
-            self.canvas.itemconfig(main_item, text=main, fill=fill)
-            timer_txt, timer_fill = "", self.muted_color
-            if reset_at:
-                left = reset_at - time.time()
-                if left > 0:
-                    timer_txt = fmt_countdown_short(reset_at)
-                    if left <= 1800:
-                        timer_fill = "#3ba55d"   # 快重置：绿，回血在即
-            self.canvas.itemconfig(timer_item, text=timer_txt, fill=timer_fill)
-            main_w = max(main_w, self.font.measure(main))
-        self.last_main_w = main_w
-        # 数字、进度条和重置时间从同一份窗口列表生成，避免过滤缺失值后错位。
-        display = [_display_windows(name, data)[:2] for name, data in
-                   (("codex", self.data), ("kimi", self.kimi_data),
-                    ("zcode", self.zcode_data))]
-        self.seg_remains = [[max(0, min(100, 100 - w["used_percent"])) for w in wins]
-                            or [None] for wins in display]
-        self.seg_windows = display
-        self.seg_resets = [[w.get("reset_at") for w in wins] or [None]
-                           for wins in display]
-        # 100% 比两位余量更宽；按实际字体和 DPI 量宽，避免与倒计时重叠。
-        seg_w = max(70, self.font_seg.measure("100%") +
-                    max(self.font_cd.measure("23h59m"),
-                        self.font_cd.measure("31d23h"), self.font_cd.measure("待刷新")) + 6)
-        bars_zone = seg_w * 2 + 3
-        self.bars_zone = bars_zone
-        self.seg_w = seg_w
-        # 紧凑宽度：小边距+标签+3+条区+3
-        self.width = 4 + label_w + 3 + bars_zone + 4
+        self._draw_meter()
         self.anchor()
 
-    def _apply_font_size(self):
-        """按任务栏高度/行数选字号：三行挤不下时自动缩小（只降不升）。"""
-        key = (self.tb_h, len(self.row_items), self.cfg["font_size"],
-               self.cfg.get("data_font_size", 8), float(self.root.tk.call("tk", "scaling")))
-        if key == self._font_layout_key:
-            return
-        row_h = self.tb_h / float(len(self.row_items))
-        want = int(self.cfg["font_size"])
-        for size in sorted({want, max(6, want - 1), 7, 6}, reverse=True):
-            if self.font.cget("size") != size:
-                self.font.configure(size=size)
-                self.font_top.configure(size=max(6, size - 1))
-            if self.font.metrics("linespace") <= row_h:
-                break
-        size = int(self.cfg.get("data_font_size", 8))
-        while True:
-            if self.font_seg.cget("size") != size:
-                self.font_seg.configure(size=size)
-            if self.font_cd.cget("size") != size:
-                self.font_cd.configure(size=size)
-            if size <= 6 or self.font_seg.metrics("linespace") <= row_h + 3:
-                break
-            size -= 1
-        self._font_layout_key = key
-
     def anchor(self):
-        """将原生额度区域布局在底部任务栏、托盘图标区左侧。
-        每行 = 标签 | 分段进度条(按余量绿/黄/红) | 余量%。
-        行高足够时竖排（文字上/条下）；紧凑时（如 16px/行）横排：
-        条与文字同行，条宽自适应剩余空间。"""
+        """Keep the meter inside the taskbar and place it immediately before the tray."""
         if self._interaction_active():
             return
         try:
@@ -2102,137 +2393,32 @@ class TokenDuck:
             if not shell:
                 return
             rect = RECT()
-            user32.GetWindowRect(shell, ctypes.byref(rect))
-            tb_h = rect.bottom - rect.top
+            if not user32.GetWindowRect(shell, ctypes.byref(rect)) or rect.bottom <= rect.top:
+                return
             tray = user32.FindWindowExW(shell, None, "TrayNotifyWnd", None)
             right_edge = rect.right
             if tray:
                 trect = RECT()
-                user32.GetWindowRect(tray, ctypes.byref(trect))
-                right_edge = trect.left
+                if user32.GetWindowRect(tray, ctypes.byref(trect)):
+                    right_edge = trect.left
+            self.tb_h = rect.bottom - rect.top
+            if self._apply_font_size() and hasattr(self, "seg_windows"):
+                self._measure_rows()
             self.screen_x = right_edge - self.width - int(self.cfg["offset_x"])
             self.screen_y = rect.top
-            self.tb_h = tb_h
-            geometry = (self.width, tb_h, self.screen_x, rect.top)
-            if geometry != getattr(self, "_anchor_geometry", None) and not self._interaction_active():
+            geometry = (self.width, self.tb_h, self.screen_x, rect.top)
+            if geometry != getattr(self, "_anchor_geometry", None):
                 if hasattr(self.canvas, "set_geometry"):
                     self.canvas.set_geometry(*geometry)
                 else:
                     self.root.geometry("%dx%d+%d+%d" % geometry)
                 self._anchor_geometry = geometry
-            if self.chip is not None:
-                self.canvas.coords(self.chip,
-                                   *_rr_points(1, 1, self.width - 1, tb_h - 1, 7))
-
-            # ----- 三行布局：标签 | 信息槽(文字上+矮条下) x 2 -----
-            n_rows = len(self.row_items)
-            row_h = tb_h / float(n_rows)
-            self._apply_font_size()
-            ls = self.font.metrics("linespace")
-            pad = 5 if self.chip is not None else 1
-            label_w = getattr(self, "label_w", 30)
-            bar_gap = 6                             # 标签与条区间距
-            seg_gap = 3                             # 两槽间隙（紧凑）
-            seg_w = getattr(self, "seg_w", 70)      # 每槽宽（文字+条）
-            bars_zone = getattr(self, "bars_zone", seg_w * 2 + seg_gap)
-            bar_h = 2                               # 细条：给文字让空间
-            seg_ls = self.font_seg.metrics("linespace")
-            # 行内空间：文字在上、条贴底。行高不够时只显示文字不画条
-            # 8pt 文字 linespace=16 已占满行；但实际字形（数字）只占约 11px，
-            # 条贴行底、文字略上移，允许 3px 重叠（视觉上数字底和条顶贴合可接受）
-            stack_ok = seg_ls - 3 + bar_h <= row_h
-            palette = self._provider_palette()
-            for i, ((label_item, main_item, timer_item), segs, rems,
-                    texts, cts) in enumerate(
-                    zip(self.row_items, self.bars, self.seg_remains,
-                        self.seg_texts, self.seg_timers)):
-                stale = bool((self.error, self.kimi_error, self.zcode_error)[i])
-                text_fill = self.muted_color if stale else self.fg
-                top_i = i * row_h
-                y_text = top_i + (row_h - ls) / 2.0 + ls / 2.0
-                self.canvas.coords(label_item, 5, y_text)
-                # 标签永远占位；main/timer 老三件套隐藏（信息已按窗口拆进槽内）
-                self.canvas.itemconfig(main_item, state="hidden")
-                self.canvas.itemconfig(timer_item, state="hidden")
-                avail = [r for r in rems if r is not None]
-                if not avail:
-                    # 无数据：main 文字兜底显示 "--"
-                    self.canvas.itemconfig(main_item, state="normal",
-                                           text="--")
-                    self.canvas.coords(main_item,
-                                       5 + label_w + bar_gap, y_text)
-                zone_x = 5 + label_w + bar_gap
-                zone_right = zone_x + bars_zone
-                # 槽位 x：单窗口拉伸占满，双窗口各半
-                n = len(avail)
-                if n == 0:
-                    slot_spans = []
-                elif n == 1:
-                    slot_spans = [(zone_x, zone_right)]
-                else:
-                    mid = (zone_x + zone_right - seg_gap) / 2.0
-                    slot_spans = [(zone_x, mid), (mid + seg_gap, zone_right)]
-                y_txt = top_i + (row_h - seg_ls) / 2.0 + seg_ls / 2.0 - 1.5
-                y_bar = top_i + row_h - bar_h - 0.5
-                for j, (bg_item, fg_item) in enumerate(segs):
-                    pct_item, cd_item = texts[j], cts[j]
-                    if j >= len(slot_spans) or not avail:
-                        self.canvas.coords(bg_item, 0, 0, 0, 0)
-                        self.canvas.coords(fg_item, 0, 0, 0, 0)
-                        self.canvas.itemconfig(pct_item, state="hidden")
-                        self.canvas.itemconfig(cd_item, state="hidden")
-                        continue
-                    sx0, sx1 = slot_spans[j]
-                    rem = avail[j] if j < len(avail) else None
-                    if rem is None:
-                        continue
-                    value = quota_percent(100 - rem, self.quota_display())
-                    # 文字：% 左对齐（黑色加粗），倒计时右对齐（黑色加粗）
-                    self.canvas.coords(pct_item, sx0, y_txt)
-                    self.canvas.itemconfig(
-                        pct_item, text="%d%%" % value, state="normal",
-                        fill=text_fill)
-                    windows = self.seg_windows[i]
-                    timing, _, _ = quota_timing(("codex", "kimi", "zcode")[i], windows[j],
-                                                 self.quota_display(), stale)
-                    if timing:
-                        self.canvas.coords(cd_item, sx1, y_txt)
-                        self.canvas.itemconfig(
-                            cd_item, text=timing,
-                            state="normal", fill=text_fill)
-                    else:
-                        self.canvas.itemconfig(cd_item, state="hidden")
-                    # 填充跟随显示口径；告急颜色始终由真实余量决定。
-                    if stack_ok:
-                        self.canvas.coords(bg_item, sx0, y_bar, sx1, y_bar + bar_h)
-                        fw = sx0 + int(round((sx1 - sx0) * value / 100.0))
-                        if value > 0:
-                            fw = max(sx0 + 2, fw)
-                        self.canvas.coords(fg_item, sx0, y_bar, fw, y_bar + bar_h)
-                        self.canvas.itemconfig(fg_item, fill=(self.muted_color if stale
-                                                              else self._remain_color(rem, i, palette)))
-                    else:
-                        self.canvas.coords(bg_item, 0, 0, 0, 0)
-                        self.canvas.coords(fg_item, 0, 0, 0, 0)
-            if hasattr(self.canvas, "commit"):
-                self.canvas.commit()
+            self._layout_rows(self.tb_h)
         except Exception:
             import traceback
-            _dbg("anchor 异常:\n"+traceback.format_exc(), force=True)
+            _dbg("anchor 异常:\n" + traceback.format_exc(), force=True)
             if isinstance(self.canvas, TaskbarCanvas) and not self.canvas.hwnd:
                 raise
-
-    @staticmethod
-    def _remain_color(rem, provider, palette):
-        if rem <= 10:
-            return palette["critical"]
-        if rem <= 25:
-            return palette["warning"]
-        return palette["providers"][provider]
-
-    def _chip_color(self):
-        """垫层色：任务栏色混入少量文字色，近似透明但整块可点击。"""
-        return _blend(self.bg, self.fg, 0.09)
 
     def _interaction_active(self):
         """菜单、弹出选择器和可交互窗口打开时，延后内容与布局更新。"""
@@ -2337,7 +2523,7 @@ class TokenDuck:
         window.transient(self.root)
         window.title("TokenDuck · 账户与登录")
         window.resizable(False, False)
-        panel = ttk.Frame(window, padding=(16, 12))
+        panel = ttk.Frame(window, padding=(16, 10))
         panel.pack(fill="both", expand=True)
         self._account_status_vars, self._account_badges, self._account_buttons = {}, {}, {}
         allow_browser = self._browser_option = tk.BooleanVar(window, value=self.cfg["allow_browser_import"])
@@ -2352,50 +2538,64 @@ class TokenDuck:
                     self._update_account_status()
 
         body_font = tkfont.nametofont("TkDefaultFont")
-        detail_width = max(body_font.measure("0") * 56, body_font.measure("订阅") * 19)
-        for provider, title in (("codex", "Codex / ChatGPT"), ("kimi", "Kimi"), ("zcode", "GLM / ZCode")):
-            box = ttk.Frame(panel, padding=(0, 5))
+        line_height = body_font.metrics("linespace")
+        detail_width = max(body_font.measure("0") * 60, body_font.measure("订阅") * 20)
+        for provider, title in _ACCOUNT_TITLES.items():
+            box = ttk.Frame(panel, padding=(0, 6))
             box.pack(fill="x")
             heading = ttk.Frame(box)
             heading.pack(fill="x")
             ttk.Label(heading, text=title, font=("Microsoft YaHei UI", 11, "bold")).pack(side="left")
             badge = self._account_badges[provider] = tk.StringVar(window)
-            ttk.Label(heading, textvariable=badge).pack(side="right")
+            ttk.Label(heading, textvariable=badge).pack(side="left", padx=(9, 0))
+            methods = ttk.Menubutton(heading, text="连接方式", direction="below", takefocus=True)
+            methods.pack(side="right")
+            menu = tk.Menu(methods, tearoff=False)
+            methods.configure(menu=menu)
+            for key in ("<Return>", "<Down>"):
+                methods.bind(key, lambda event: event.widget.event_generate("<<Invoke>>") or "break")
+            primary = ttk.Button(heading, text="验证连接", width=10,
+                                 command=lambda p=provider: self._account_primary(p))
+            primary.pack(side="right", padx=(6, 5))
+            self._account_buttons[provider] = (primary, methods)
             detail = self._account_status_vars[provider] = tk.StringVar(window)
-            area = ttk.Frame(box, width=detail_width, height=body_font.metrics("linespace") * 2 + 4)
-            area.pack(fill="x", pady=(2, 3))
+            area = ttk.Frame(box, width=detail_width, height=line_height * 3 + 3)
+            area.pack(fill="x", pady=(3, 0))
             area.pack_propagate(False)
             ttk.Label(area, textvariable=detail, wraplength=detail_width, justify="left").pack(anchor="w")
-            row = ttk.Frame(box)
-            row.pack(anchor="w")
-            actions = [("验证连接", lambda p=provider: self.verify_account(p))]
             if provider == "codex":
-                actions.append(("官方登录", self.connect_codex))
+                menu.add_command(label="官方登录…", command=self.connect_codex)
             else:
                 if provider == "kimi":
-                    actions.append(("连接 / 切换", lambda: self.rebind_kimi(allow_browser.get())))
+                    menu.add_command(label="连接 / 切换", command=lambda: self.rebind_kimi(allow_browser.get()))
                 label, target = desktop_login_link(provider)
-                actions.append((label, lambda p=provider, t=target: self._open_login_link(p, t)))
-                actions.append(("Code key…" if provider == "kimi" else "套餐 key…",
-                                lambda p=provider: self.configure_key(p)))
-            buttons = self._account_buttons[provider] = []
-            for label, command in actions:
-                button = ttk.Button(row, text=label, command=command)
-                button.pack(side="left", padx=(0, 5))
-                buttons.append(button)
+                menu.add_command(label=label, command=lambda p=provider, t=target: self._open_login_link(p, t))
+                menu.add_command(label="Kimi Code key…" if provider == "kimi" else "套餐 key…",
+                                 command=lambda p=provider: self.configure_key(p))
             if provider == "kimi":
-                option = ttk.Checkbutton(box, text="桌面端无可用登录时允许读取浏览器（连接成功后记住）",
-                                         variable=allow_browser, command=browser_toggled)
-                option.pack(anchor="w", pady=(4, 0))
-                buttons.append(option)
-            ttk.Separator(panel).pack(fill="x", pady=4)
+                menu.add_separator()
+                menu.add_checkbutton(label="桌面端无登录时允许读取浏览器（连接成功后记住）",
+                                     variable=allow_browser, command=browser_toggled)
+            ttk.Separator(panel).pack(fill="x")
         footer = ttk.Frame(panel)
-        footer.pack(fill="x", pady=(4, 0))
-        ttk.Label(footer, text="请在官方客户端或网页完成身份验证。").pack(side="left")
-        ttk.Button(footer, text="完成", command=window.destroy).pack(side="right")
+        footer.pack(fill="x", pady=(6, 0))
+        close = ttk.Button(footer, text="完成", width=7, command=window.destroy)
+        close.pack(side="right")
+        width = max(detail_width - close.winfo_reqwidth() - 10, 1)
+        note = ttk.Frame(footer, width=width, height=line_height * 3 + 3)
+        note.pack(side="left", fill="x", expand=True)
+        note.pack_propagate(False)
+        self._account_notice_text = tk.StringVar(window)
+        ttk.Label(note, textvariable=self._account_notice_text, wraplength=width, justify="left").pack(anchor="w")
         self._update_account_status()
         self._load_account_sources()
         window.deiconify()
+
+    def _account_primary(self, provider):
+        if provider == "codex" and self._codex_login is not None:
+            self._cancel_codex_login()
+        else:
+            self.verify_account(provider)
 
     def _open_login_link(self, provider, target):
         try:
@@ -2413,6 +2613,7 @@ class TokenDuck:
 
         def loaded(labels):
             if self._source_ticket is ticket:
+                self._source_ticket = None
                 self._account_sources = labels
                 self._update_account_status()
 
@@ -2431,35 +2632,41 @@ class TokenDuck:
             return
         for provider, (data_field, error_field) in _ACCOUNT_FIELDS.items():
             error = getattr(self, error_field)
+            data = getattr(self, data_field)
             stamp = self.last_success.get(provider)
             source = "官方 Codex 登录" if provider == "codex" else self._account_sources.get(provider, "")
             verified = datetime.fromtimestamp(stamp).strftime("最近读取 %m-%d %H:%M:%S") if stamp else ""
+            plan = _subscription_plan(provider, data) if stamp else ""
+            metadata = " · ".join(filter(None, (plan, source, verified)))
             busy = self._account_busy.get(provider)
-            notice = self._account_notices.get(provider)
             issue = self.last_issues.get(provider)
             if busy:
                 badge, detail = "进行中", busy
-            elif notice:
-                badge = "已连接" if stamp and not error and _display_windows(provider, getattr(self, data_field)) else "需处理"
-                detail = notice
             elif error == "上次记录，等待刷新":
-                badge, detail = "待验证", " · ".join(filter(None, ("上次记录", verified)))
+                badge, detail = "待验证", "上次记录，正在等候刷新。"
             elif error:
                 badge = ISSUE_LABELS[issue["kind"]] if issue else "待重试"
-                detail = error + ("\n" + verified if verified else "")
-            elif stamp and not _display_windows(provider, getattr(self, data_field)):
-                badge, detail = "暂无额度", "服务已响应，当前未提供额度窗口。 " + verified
+                detail = error
+            elif stamp and not _display_windows(provider, data):
+                badge, detail = "暂无额度", "服务已响应，当前未提供额度窗口。"
             elif stamp:
-                badge, detail = "已连接", " · ".join(filter(None, (source, verified)))
+                badge, detail = "已连接", ""
                 if issue:
                     when = datetime.fromtimestamp(issue["at"]).strftime("%m-%d %H:%M")
-                    detail += "\n上次异常 " + when + " · " + ISSUE_LABELS[issue["kind"]]
+                    detail = "上次异常 " + when + " · " + ISSUE_LABELS[issue["kind"]]
             else:
                 badge, detail = "待连接", _LOGIN_HINTS[provider]
             self._account_badges[provider].set(badge)
-            self._account_status_vars[provider].set(detail)
-            for button in self._account_buttons[provider]:
-                button.state(["disabled"] if busy else ["!disabled"])
+            self._account_status_vars[provider].set("\n".join(filter(None, (metadata, detail))))
+            primary, methods = self._account_buttons[provider]
+            cancellable = provider == "codex" and self._codex_login is not None and not self._codex_login[1].is_set()
+            primary.configure(text="取消本次登录" if cancellable else "验证连接")
+            primary.state(["disabled"] if busy and not cancellable else ["!disabled"])
+            methods.state(["disabled"] if busy else ["!disabled"])
+        last = next(reversed(self._account_notices), None)
+        note = (f"{_ACCOUNT_TITLES[last]} 上次操作 · {self._account_notices[last]}"
+                if last else "身份验证在官方客户端或网页完成。")
+        self._account_notice_text.set(note)
 
     def _account_action(self, provider, progress, operation, done=None):
         """One interactive operation per provider, including across dialog close/reopen."""
@@ -2467,15 +2674,10 @@ class TokenDuck:
             return
         self._account_busy[provider] = progress
         self._account_notices.pop(provider, None)
+        if done:
+            # Keep callbacks that own Tk variables alive on the UI thread through shutdown.
+            self._account_callbacks[provider] = done
         self._update_account_status()
-
-        def finish(error):
-            self._account_busy.pop(provider, None)
-            if error:
-                self._account_notices[provider] = error
-            if done:
-                done(error)
-            self._data_updated()
 
         def work():
             error = None
@@ -2485,9 +2687,20 @@ class TokenDuck:
                 error = str(exc)
             except Exception as exc:
                 error = "操作未完成，请重试（%s）" % type(exc).__name__
-            self._post_ui(lambda: finish(error))
+            self._post_ui(lambda: self._finish_account_action(provider, error))
 
         threading.Thread(target=work, daemon=True).start()
+
+    def _finish_account_action(self, provider, error):
+        self._account_busy.pop(provider, None)
+        if error:
+            self._account_notices[provider] = error
+        done = self._account_callbacks.pop(provider, None)
+        if done:
+            done(error)
+        if not error and provider in ("kimi", "zcode"):
+            self._load_account_sources()
+        self._data_updated()
 
     def verify_account(self, provider):
         self._account_action(provider, "正在读取这个平台的订阅额度…", lambda: self._check_one(provider))
@@ -2508,13 +2721,16 @@ class TokenDuck:
         panel.pack(fill="both", expand=True)
         ttk.Label(panel, text="套餐 key", font=("Microsoft YaHei UI", 11, "bold")).pack(anchor="w")
         ttk.Label(panel, text="验证额度成功后，使用 Windows 当前用户加密保存。").pack(anchor="w", pady=(3, 8))
-        site = tk.StringVar(window, value="Z.ai" if self._account_sources.get(provider) == "Z.ai 套餐 key" else "智谱 BigModel")
+        sites_by_label = {"BigModel 套餐 key": "bigmodel", "Z.ai 套餐 key": "zai"}
+        known_site = sites_by_label.get(self._account_sources.get(provider), "") if self._source_ticket is None else ""
+        site = tk.StringVar(window, value=known_site)
         controls = []
         if provider == "zcode":
             sites = ttk.Frame(panel)
             sites.pack(anchor="w", pady=(0, 8))
-            for name in ("智谱 BigModel", "Z.ai"):
-                radio = ttk.Radiobutton(sites, text=name, value=name, variable=site)
+            ttk.Label(sites, text="key 所属站点").pack(side="left", padx=(0, 8))
+            for site_id, name in (("bigmodel", "智谱 BigModel"), ("zai", "Z.ai")):
+                radio = ttk.Radiobutton(sites, text=name, value=site_id, variable=site)
                 radio.pack(side="left", padx=(0, 8))
                 controls.append(radio)
         entry = ttk.Entry(panel, width=44, show="●")
@@ -2527,12 +2743,15 @@ class TokenDuck:
         def save(remove=False):
             if provider in self._account_busy:
                 return
+            selected_site = site.get()
+            if provider == "zcode" and not remove and selected_site not in ("bigmodel", "zai"):
+                status.set("请先选择这个 key 所属的站点。")
+                return
             key = entry.get().strip()
             if not remove and not key:
                 status.set("请填写已有套餐的 key。")
                 entry.focus_set()
                 return
-            selected_site = "zai" if site.get() == "Z.ai" else "bigmodel"
             progress = "正在移除手动 key 并检查本机连接…" if remove else "正在验证套餐 key…"
             entry.delete(0, "end")
             for control in controls:
@@ -2556,35 +2775,49 @@ class TokenDuck:
         submit = ttk.Button(buttons, text="验证并保存", command=save)
         submit.pack(side="right")
         controls.extend((entry, remove_button, submit))
+        if provider == "zcode":
+            def update_destination(*_):
+                name = {"zai": "Z.ai", "bigmodel": "BigModel"}.get(site.get())
+                submit.configure(text=f"在 {name} 验证并保存" if name else "选择站点后验证")
+                submit.state(["!disabled"] if name else ["disabled"])
+            for radio in sites.winfo_children():
+                if isinstance(radio, ttk.Radiobutton):
+                    radio.configure(command=update_destination)
+            update_destination()
         entry.bind("<Return>", lambda _event: save())
         window.grab_set()
         entry.focus_set()
 
     def _change_key(self, provider, key, site, remove):
         field = "kimi_api_key" if provider == "kimi" else "zcode_key"
-        with self.fetch_lock:
+        with self._provider_locks[provider]:
             if remove:
-                ACCOUNT_STORE.update({"kimi_auth_mode": "web"} if provider == "kimi" else {}, remove=(field,))
-                # An unsuccessful fallback must not display the removed account's quota.
-                self._forget_quota(provider)
+                changes = {"kimi_auth_mode": "web"} if provider == "kimi" else {}
+                self._commit_connection(provider, None, lambda: ACCOUNT_STORE.update(changes, remove=(field,)))
                 self._fetch_provider(provider)
+                self._save_cache()
             else:
                 if provider == "kimi":
                     data = _fetch_kimi_by_api_key(key)
                     changes = {field: key, "kimi_auth_mode": "key"}
                 else:
+                    if site not in ("zai", "bigmodel"):
+                        raise RuntimeError("请先选择套餐 key 所属站点。")
                     root = "https://api.z.ai" if site == "zai" else "https://open.bigmodel.cn"
                     wins, level, name, until = _fetch_zcode_monitor(credential=(key, root))
                     if not wins:
                         raise RuntimeError("未读到套餐额度，请检查站点和 key 后重试。")
                     data = {"windows": wins, "level": level, "plan_name": name, "until": until}
                     changes = {field: {"key": key, "site": site}}
-                ACCOUNT_STORE.update(changes)
-                self._accept_quota(provider, data, new_connection=True)
-            self._save_cache()
+                self._commit_connection(provider, data, lambda: ACCOUNT_STORE.update(changes))
 
     def connect_codex(self):
         if "codex" in self._account_busy:
+            return
+        if os.path.exists(AUTH_PATH):
+            self._account_notices["codex"] = (
+                "已有官方登录记录。请在 Codex 官方客户端完成续登或切换账号，再点“验证连接”。")
+            self._update_account_status()
             return
         official = os.path.join(os.environ.get("LOCALAPPDATA", ""), "Programs", "OpenAI", "Codex", "bin", "codex.exe")
         command = official if os.path.isfile(official) else shutil.which("codex.exe")
@@ -2595,31 +2828,75 @@ class TokenDuck:
                 self._open_login_link("codex", "https://developers.openai.com/codex/cli/")
             return
 
+        if not messagebox.askokcancel(
+                "Codex 官方登录", "将启动官方 CLI 并在浏览器登录。此操作可能改变本机 Codex 登录状态。继续吗？",
+                default="cancel", parent=self._account_window):
+            return
+        if os.path.exists(AUTH_PATH):
+            self.verify_account("codex")
+            return
+        try:
+            process = subprocess.Popen([command, "login"], stdin=subprocess.DEVNULL,
+                                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                       creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        except OSError:
+            self._account_notices["codex"] = "未能启动官方 Codex CLI，请检查安装后重试。"
+            self._update_account_status()
+            return
+        cancelled = threading.Event()
+        attempt = self._codex_login = (process, cancelled)
+
+        def verifying():
+            if self._codex_login is attempt:
+                self._codex_login = None
+                self._account_busy["codex"] = "官方登录已完成，正在验证额度…"
+                self._update_account_status()
+
         def login():
             try:
-                result = subprocess.run([command, "login"], stdin=subprocess.DEVNULL,
-                                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=600,
-                                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                code = process.wait(timeout=600)
             except subprocess.TimeoutExpired:
-                raise RuntimeError("官方登录已超时，请重新点击“官方登录”。")
-            except OSError:
-                raise RuntimeError("未能启动官方 Codex CLI，请检查安装后重试。")
-            if result.returncode:
+                process.kill()
+                process.wait()
+                raise RuntimeError("官方登录已超时，可以重新发起登录。")
+            if cancelled.is_set():
+                raise RuntimeError("已取消本次官方登录。")
+            if code:
                 raise RuntimeError("官方登录未完成。可以重新登录，或验证现有连接。")
+            self._post_ui(verifying)
             self._check_one("codex", new_login=True)
 
-        self._account_action("codex", "请在官方浏览器页面完成登录。返回后会自动验证额度。", login)
+        def finished(_error):
+            if self._codex_login is attempt:
+                self._codex_login = None
+
+        self._account_action("codex", "请在官方浏览器页面完成登录。返回后会自动验证额度。", login, finished)
+
+    def _cancel_codex_login(self):
+        if self._codex_login is None:
+            return
+        process, cancelled = self._codex_login
+        if process.poll() is not None or cancelled.is_set():
+            return
+        cancelled.set()
+        try:
+            process.terminate()
+        except OSError:
+            if process.poll() is None:
+                cancelled.clear()
+                self._account_notices["codex"] = "未能取消本次登录，可稍后重试。"
+        if not self.stop_event.is_set():
+            self._update_account_status()
 
     def rebind_kimi(self, allow_browser=None):
         def connect():
-            with self.fetch_lock:
+            with self._provider_locks["kimi"]:
                 try:
-                    data = connect_kimi_account(allow_browser)
+                    connect_kimi_account(allow_browser, commit=lambda data, persist:
+                                         self._commit_connection("kimi", data, persist))
                 except (RuntimeError, OSError) as exc:
                     reason = str(exc) if isinstance(exc, RuntimeError) else "请检查网络后重试"
                     raise RuntimeError("连接失败，已保留原绑定。" + reason) from exc
-                self._accept_quota("kimi", data, new_connection=True)
-                self._save_cache()
 
         def remember(error):
             if error or allow_browser is None or self.cfg["allow_browser_import"] == allow_browser:
@@ -2644,49 +2921,76 @@ class TokenDuck:
         window.transient(self.root)
         window.title("TokenDuck · 显示与刷新设置")
         window.resizable(False, False)
-        window.attributes("-topmost", True)
-        panel = ttk.Frame(window, padding=18)
+        panel = ttk.Frame(window, padding=16)
         panel.pack(fill="both", expand=True)
-        ttk.Label(panel, text="任务栏常驻显示", font=("Microsoft YaHei UI", 11, "bold")).grid(
-            row=0, column=0, columnspan=2, sticky="w", pady=(0, 10))
-        values = {}
-        fields = (("data_font_size", "额度字号", 6, 14),
-                  ("offset_x", "与托盘的间距（像素）", -1000, 10000),
-                  ("interval_minutes", "自动刷新间隔（分钟）", 1, 1440))
-        for row, (key, label, lo, hi) in enumerate(fields, 1):
-            ttk.Label(panel, text=label).grid(row=row, column=0, sticky="w", pady=6, padx=(0, 15))
-            variable = values[key] = tk.StringVar(value=str(self.cfg.get(key, DEFAULT_CONFIG[key])))
-            ttk.Spinbox(panel, from_=lo, to=hi, width=10, textvariable=variable).grid(row=row, column=1)
+        panel.columnconfigure(1, weight=1)
+        ttk.Label(panel, text="任务栏预览", font=("Microsoft YaHei UI", 11, "bold")).grid(
+            row=0, column=0, sticky="w")
+        caption = ttk.Label(panel, anchor="e", width=30)
+        caption.grid(row=0, column=1, sticky="e")
+        preview = self._settings_preview = MeterPreview(panel, self, caption)
+        preview.strip.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(7, 12))
+
         mode = tk.StringVar(window, value=self.quota_display())
-        ttk.Label(panel, text="额度显示方式").grid(row=4, column=0, sticky="w", pady=6)
+        ttk.Label(panel, text="额度显示").grid(row=2, column=0, sticky="w")
         choices = ttk.Frame(panel)
-        choices.grid(row=4, column=1, sticky="w")
-        ttk.Style(window).configure("Quota.Toolbutton", padding=(10, 6))
+        choices.grid(row=2, column=1, sticky="e")
+        ttk.Style(window).configure("Quota.Toolbutton", padding=(10, 5))
         self._settings_mode_buttons = {}
         for label, value in (("剩余额度", "remaining"), ("已用额度", "used")):
-            button = ttk.Radiobutton(choices, text=label, variable=mode, value=value, style="Quota.Toolbutton")
-            button.pack(side="left", padx=(0, 6))
+            button = ttk.Radiobutton(choices, text=label, variable=mode, value=value,
+                                     style="Quota.Toolbutton", command=lambda: preview.update(quota_display=mode.get()))
+            button.pack(side="left", padx=(5, 0))
             self._settings_mode_buttons[value] = button
-        ttk.Label(panel, text="进度条配色").grid(row=5, column=0, sticky="w", pady=(12, 4))
-        picker = self._settings_palette = PalettePicker(panel, self.bg, self.cfg["palette"], self.cfg["custom_colors"])
-        picker.grid(row=6, column=0, columnspan=2, sticky="ew")
-        ttk.Label(panel, text="点击平台色块可单独选色。余量 ≤25% 显橙色，≤10% 显红色。").grid(
-            row=7, column=0, columnspan=2, sticky="w", pady=(7, 12))
+
+        ttk.Label(panel, text="进度条配色").grid(row=3, column=0, sticky="w", pady=(10, 5))
+        ttk.Label(panel, text="点击平台色块可单独选色").grid(row=3, column=1, sticky="e", pady=(10, 5))
+        picker = self._settings_palette = PalettePicker(
+            panel, self.bg, self.cfg["palette"], self.cfg["custom_colors"],
+            on_change=lambda scheme, inks: preview.update(palette=scheme, custom_colors=inks))
+        picker.grid(row=4, column=0, columnspan=2, sticky="ew")
+        ttk.Label(panel, text="余量 ≤25% 显橙色，≤10% 显红色。").grid(
+            row=5, column=0, columnspan=2, sticky="w", pady=(5, 9))
+        ttk.Separator(panel).grid(row=6, column=0, columnspan=2, sticky="ew", pady=(0, 6))
+
+        values = self._settings_fields = {}
+        traces = []
+        fields = (("data_font_size", "额度字号", "pt", 6, 14),
+                  ("offset_x", "与托盘的间距", "像素", -1000, 10000),
+                  ("interval_minutes", "自动刷新间隔", "分钟", 1, 1440))
+
+        def adjust(key, lo, hi):
+            try:
+                value = int(values[key].get())
+            except ValueError:
+                return
+            if lo <= value <= hi:
+                preview.update(**{key: value})
+
+        for row, (key, label, unit, lo, hi) in enumerate(fields, 7):
+            ttk.Label(panel, text=label).grid(row=row, column=0, sticky="w", pady=4)
+            box = ttk.Frame(panel)
+            box.grid(row=row, column=1, sticky="e")
+            variable = values[key] = tk.StringVar(window, value=str(self.cfg.get(key, DEFAULT_CONFIG[key])))
+            spin = ttk.Spinbox(box, from_=lo, to=hi, width=9, textvariable=variable, justify="center")
+            spin.pack(side="left")
+            ttk.Label(box, text=unit, width=5).pack(side="left", padx=(8, 0))
+            if key != "interval_minutes":
+                token = variable.trace_add("write", lambda *_, k=key, low=lo, high=hi: adjust(k, low, high))
+                traces.append((variable, token))
 
         def apply():
-            settings = dict(self.cfg)
-            settings["quota_display"] = mode.get()
-            settings["palette"] = picker.scheme.get()
-            settings["custom_colors"] = list(picker.custom)
-            try:
-                for key, _, lo, hi in fields:
+            settings = dict(self.cfg, quota_display=mode.get(), palette=picker.scheme.get(),
+                            custom_colors=list(picker.custom))
+            for key, label, _, lo, hi in fields:
+                try:
                     n = int(values[key].get())
                     if not lo <= n <= hi:
                         raise ValueError()
-                    settings[key] = n
-            except ValueError:
-                messagebox.showinfo("请检查设置", "请填写范围内的整数。", parent=window)
-                return
+                except ValueError:
+                    messagebox.showinfo("请检查设置", f"{label}应为 {lo} 至 {hi} 之间的整数。", parent=window)
+                    return
+                settings[key] = n
             try:
                 save_config(settings)
             except OSError:
@@ -2696,11 +3000,20 @@ class TokenDuck:
             window.destroy()
             self.render()
 
+        def closed(event):
+            if event.widget is window:
+                for variable, token in traces:
+                    variable.trace_remove("write", token)
+                self._settings_fields = {}
+                self._settings_preview = None
+
         footer = ttk.Frame(panel)
-        footer.grid(row=8, column=0, columnspan=2, sticky="e")
+        footer.grid(row=10, column=0, columnspan=2, sticky="e", pady=(12, 0))
         ttk.Button(footer, text="取消", command=window.destroy).pack(side="left", padx=(0, 6))
         self._settings_save_button = ttk.Button(footer, text="保存并应用", command=apply)
         self._settings_save_button.pack(side="left")
+        window.bind("<Escape>", lambda _event: window.destroy())
+        window.bind("<Destroy>", closed)
         if not hidden:
             window.deiconify()
 
@@ -2711,23 +3024,26 @@ class TokenDuck:
                             "任务栏常驻显示额度；右键查看详情、管理和刷新。", parent=self.root)
 
     def toggle_autostart(self):
-        if self.autostart_var.get():
-            try:
+        enabled = self.autostart_var.get()
+        try:
+            if enabled:
                 write_autostart()
-            except Exception as e:
-                self.error = "写入开机自启失败：%s" % e
-        else:
-            try:
-                os.remove(STARTUP_VBS)
-            except FileNotFoundError:
-                pass
-            except Exception as e:
-                self.error = "删除开机自启失败：%s" % e
+            else:
+                try:
+                    os.remove(STARTUP_VBS)
+                except FileNotFoundError:
+                    pass
+        except OSError:
+            self.autostart_var.set(self.autostart_enabled())
+            action = "开启" if enabled else "关闭"
+            messagebox.showerror("开机启动", f"无法{action}开机启动，请检查启动文件夹的写入权限。", parent=self.root)
 
     # ---------- 主循环 ----------
 
     def quit(self):
         self.stop_event.set()
+        self._cancel_codex_login()
+        self._account_callbacks.clear()
         self.canvas.close()
         while not self._ui_queue.empty():
             self._ui_queue.get_nowait()
@@ -2809,9 +3125,9 @@ class TokenDuck:
         for segs in self.bars:
             for bg_item, _ in segs:
                 self.canvas.itemconfig(bg_item, fill=track)
-        for label_item, _, timer_item in self.row_items:
+        for label_item, _, stale_item in self.row_items:
             self.canvas.itemconfig(label_item, fill=muted)
-            self.canvas.itemconfig(timer_item, fill=muted)
+            self.canvas.itemconfig(stale_item, fill=muted)
         for texts, timers in zip(self.seg_texts, self.seg_timers):
             for item in texts + timers:
                 self.canvas.itemconfig(item, fill=fg)
@@ -2833,8 +3149,16 @@ def write_autostart():
     content = ('Set sh = CreateObject("Wscript.Shell")\r\n'
                'sh.Run "%s", 0, False\r\n' % command.replace('"', '""'))
     os.makedirs(os.path.dirname(STARTUP_VBS), exist_ok=True)
-    with open(STARTUP_VBS, "w", encoding="utf-16") as f:
-        f.write(content)
+    temporary = STARTUP_VBS + ".tmp"
+    try:
+        with open(temporary, "w", encoding="utf-16", newline="") as f:
+            f.write(content)
+        os.replace(temporary, STARTUP_VBS)
+    finally:
+        try:
+            os.remove(temporary)
+        except FileNotFoundError:
+            pass
 
 
 _INSTANCE_MUTEX = None
@@ -2947,7 +3271,7 @@ def self_check():
             bar.cfg["quota_display"] = "used"
             bar.update_menu_details()
             report["glm_exact_used_counts_visible"] = all(any(text in label for label in menu_labels())
-                for text in ("已用 0 / 12,000", "已用 2,626 / 60,000"))
+                for text in ("GLM / ZCode · 已用", "0 / 12,000 · 0%", "2,626 / 60,000 · 4%"))
             bar.cfg["quota_display"] = "remaining"
             bar.zcode_data = {"windows": [
                 {"tag": "5h", "used_percent": 0, "amount": 100, "amount_left": 100},
@@ -2992,6 +3316,14 @@ def self_check():
             picker.choices["coast"].invoke()
             report["palette_picker_available"] = (picker.scheme.get() == "coast" and len(picker.choices) == 5
                                                   and len(picker.swatches) == 3)
+            preview = bar._settings_preview
+            bar._settings_fields["data_font_size"].set("14")
+            report["preview_is_independent"] = (preview.canvas is not bar.canvas and
+                preview.canvas.itemcget(preview.seg_texts[0][0], "text") == "周 82%" and
+                preview.canvas.itemcget(preview.bars[0][0][1], "fill") == _quota_palette(bar.bg, "coast")["providers"][0]
+                and bar.cfg["palette"] == "classic" and bar.cfg["data_font_size"] != 14)
+            report["large_font_keeps_progress"] = all(
+                preview.canvas.coords(row[0][0])[2] > 0 for row in preview.bars)
             bar._settings_window.destroy()
         finally:
             bar.quit()
@@ -3057,7 +3389,10 @@ def main():
         except Exception:
             pass
     if os.path.isfile(STARTUP_VBS):
-        write_autostart()  # 已启用自启时，升级为当前实际启动的 exe 或脚本路径。
+        try:
+            write_autostart()
+        except OSError:
+            _dbg("无法同步开机启动路径，继续本次启动", force=True)
     cfg = load_config()
     bar = TokenDuck(cfg)
     if open_accounts_at_start(sys.argv[1:], bar.last_success):

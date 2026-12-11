@@ -26,11 +26,11 @@ Right-click the taskbar widget to see subscription details, with Kimi monthly to
 
 The default is **remaining** allowance. Choose **剩余额度** (remaining) or **已用额度** (used) in **显示与刷新设置…**. Percentages, bar fill and convertible counts change together. Unused Kimi windows show `100%` remaining or `0%` used. Failed refreshes mute the last reading and add `*`.
 
-The account window distinguishes temporary failures, rate limiting and connections that need authentication. After the next successful read, it shows the time and category of the last failed read alongside the current connection status.
+The account window distinguishes temporary failures, rate limiting and connections that need authentication. After the next successful read, it shows the time and category of the last failed read alongside the current connection status. Use **连接方式** (connection methods) to manage sign-in and keys. Each provider refreshes independently.
 
 The classic palette uses Codex green, Kimi blue and GLM purple, as shown above. Preview Classic, Coast, Garden or Slate in display settings, or click a provider swatch to choose your own color. Save to apply. Low remaining capacity turns orange at 25% and red at 10% in every scheme.
 
-Short-term quota bars remain visible in the taskbar. Supplementary details appear as read-only rows above the actions in the right-click menu, using the current readings each time the menu opens.
+The standard two columns show 5-hour and weekly quotas. Single windows and other combinations carry explicit period labels. A red percentage remains visible when a bar runs empty. Display settings preview the shared layout with sample readings at the current taskbar height.
 
 GLM details include exact 5-hour and weekly counts against their totals, with thousands separators. Counts follow remaining/used mode; missing counts are never estimated from rounded percentages.
 
@@ -42,7 +42,7 @@ GLM's 5-hour quota recovers dynamically. If the API omits the next recovery time
 
 | Service | Connection |
 | --- | --- |
-| Codex / ChatGPT | Read the official local Codex login; invoke the official login flow when requested |
+| Codex / ChatGPT | Verify the local session. First-time users can confirm official sign-in. For an existing login, use the official client to switch accounts or sign in again. |
 | Kimi | Prefer the desktop login and attempt to create an independent session; optional browser connection or an existing Kimi Code key |
 | GLM Coding Plan / ZCode | Read local ZCode plan credentials or use an existing BigModel / Z.ai plan key |
 
