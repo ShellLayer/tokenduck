@@ -115,6 +115,9 @@ def main():
     u.SetForegroundWindow.argtypes = [W.HWND]
     u.GetAncestor.argtypes, u.GetAncestor.restype = [W.HWND, W.UINT], W.HWND
     u.GetWindowRect.argtypes = [W.HWND, ctypes.POINTER(W.RECT)]
+    u.IsWindowVisible.argtypes = [W.HWND]
+    kernel = ctypes.WinDLL("kernel32")
+    kernel.GetTickCount.restype = W.DWORD
     foreground = u.GetForegroundWindow()
     with tempfile.TemporaryDirectory() as directory, \
             patch.object(app, "DATA_DIR", directory), \
@@ -147,15 +150,16 @@ def main():
         bar.error = bar.kimi_error = bar.zcode_error = None
         events, handles, errors = [], {}, []
         checked = {"used": False, "remaining": False}
-        start = time.monotonic()
+        start = kernel.GetTickCount()
+        holds = {}
         hook_type = ctypes.WINFUNCTYPE(None, W.HANDLE, W.DWORD, W.HWND, W.LONG, W.LONG, W.DWORD, W.DWORD)
 
         @hook_type
-        def changed(_hook, event, hwnd, object_id, child_id, _thread, _stamp):
+        def changed(_hook, event, hwnd, object_id, child_id, _thread, stamp):
             if object_id == 0 and child_id == 0 and hwnd in handles.values():
                 rect = W.RECT()
                 u.GetWindowRect(hwnd, ctypes.byref(rect))
-                events.append((round((time.monotonic()-start)*1000), event, hwnd,
+                events.append(((stamp - start) & 0xffffffff, event, hwnd,
                                (rect.left, rect.top, rect.right, rect.bottom)))
 
         u.SetWinEventHook.argtypes = [W.DWORD, W.DWORD, W.HMODULE, hook_type, W.DWORD, W.DWORD, W.DWORD]
@@ -168,10 +172,27 @@ def main():
             errors.append(exc.__name__+": "+str(value))
             bar.root.quit()
 
+        def watch(name, window):
+            # The initial native show can be delivered well after Tk's scheduled open.
+            bar.root.update_idletasks()
+            hwnd = handles[name] = u.GetAncestor(window.winfo_id(), 2)
+            assert hwnd and u.IsWindowVisible(hwnd), name
+            holds[name] = [(kernel.GetTickCount() - start) & 0xffffffff]
+
+        def end_watch(name):
+            assert u.IsWindowVisible(handles[name]), name
+            holds[name].append((kernel.GetTickCount() - start) & 0xffffffff)
+
         def open_settings():
             bar.show_display_settings()
-            bar.root.update_idletasks()
-            handles["settings"] = u.GetAncestor(bar._settings_window.winfo_id(), 2)
+            watch("settings", bar._settings_window)
+            bar.root.after(500, lambda: select("used"))
+            bar.root.after(700, lambda: threading.Thread(target=lambda: bar._post_ui(bar.render), daemon=True).start())
+            bar.root.after(800, bar._anchor_tick)
+            bar.root.after(900, bar._render_tick)
+            bar.root.after(1100, lambda: select("remaining"))
+            bar.root.after(1500, lambda: select("used"))
+            bar.root.after(2300, save)
 
         def select(mode):
             assert bar._settings_window.state() == "normal"
@@ -203,6 +224,7 @@ def main():
             assert bar.cfg == app.DEFAULT_CONFIG
             assert preview.canvas.itemcget(preview.bars[0][0][1], "fill") == quota_palette(
                 bar.bg, "custom", picker.custom)["providers"][0]
+            end_watch("settings")
             bar._settings_save_button.invoke()
             cfg = app.load_config()
             assert cfg["data_font_size"] == 14 and cfg["offset_x"] == 12
@@ -213,11 +235,23 @@ def main():
             bar._settings_palette.choices["coast"].invoke()
             bar._settings_window.destroy()
             assert bar.cfg["palette"] == cfg["palette"] == app.load_config()["palette"]
+            bar.root.after(300, open_accounts)
 
         def open_accounts():
             bar.show_account_settings()
-            bar.root.update_idletasks()
-            handles["accounts"] = u.GetAncestor(bar._account_window.winfo_id(), 2)
+            watch("accounts", bar._account_window)
+            bar.root.after(400, check_account)
+            bar.root.after(500, bar.render)
+            bar.root.after(750, release.set)
+            bar.root.after(900, bar.apply_theme)
+            bar.root.after(1200, retry_account)
+            bar.root.after(1900, check_result)
+            bar.root.after(2300, close_accounts)
+
+        def close_accounts():
+            end_watch("accounts")
+            bar._account_window.destroy()
+            bar.root.after(1200, bar.root.quit)
 
         def check_account():
             button = bar._account_buttons["codex"][0]
@@ -244,22 +278,6 @@ def main():
         try:
             bar.root.after(0, bar._native_tick)
             bar.root.after(100, open_settings)
-            bar.root.after(600, lambda: select("used"))
-            bar.root.after(800, lambda: threading.Thread(target=lambda: bar._post_ui(bar.render), daemon=True).start())
-            bar.root.after(900, bar._anchor_tick)
-            bar.root.after(1000, bar._render_tick)
-            bar.root.after(1200, lambda: select("remaining"))
-            bar.root.after(1600, lambda: select("used"))
-            bar.root.after(2400, save)
-            bar.root.after(2700, open_accounts)
-            bar.root.after(3100, check_account)
-            bar.root.after(3200, bar.render)
-            bar.root.after(3450, release.set)
-            bar.root.after(3600, bar.apply_theme)
-            bar.root.after(3900, retry_account)
-            bar.root.after(4600, check_result)
-            bar.root.after(5000, lambda: bar._account_window.destroy())
-            bar.root.after(6200, bar.root.quit)
             bar.root.mainloop()
             assert not errors, errors
             assert all(checked.values())
@@ -268,8 +286,10 @@ def main():
             assert not bar._render_pending, "Deferred data did not resume after closing the dialogs"
             assert all(any(e[2] == handles[name] for e in events) for name in ("settings", "accounts")), \
                 "Native window events were not observed for both dialogs"
-            stable = [e for e in events if (e[2] == handles.get("settings") and 400 <= e[0] < 2300) or
-                      (e[2] == handles.get("accounts") and 3000 <= e[0] < 4900)]
+            stable = []
+            for name, (opened, closed) in holds.items():
+                assert closed - opened >= 2200, (name, opened, closed)
+                stable.extend(e for e in events if e[2] == handles[name] and opened < e[0] < closed)
             flickers = [e for e in stable if e[1] in (0x8002, 0x8003, 0x800b)]
             assert not flickers, flickers[:8]
             check_connection_menu(bar, u)
@@ -283,6 +303,7 @@ def main():
                               "key_failure_retry_and_reopen_during_verification": True,
                               "mode_buttons_and_save_work": True, "post_opening_show_hide_resize_events": len(flickers),
                               "native_window_events_observed": len(events),
+                              "stable_hold_ms": {name: end - begin for name, (begin, end) in holds.items()},
                               "deferred_update_resumed": True, "delayed_taskbar_startup_recovers": True,
                               "screen_capture_used": False}))
         finally:
