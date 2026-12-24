@@ -44,8 +44,8 @@ def main():
             assert sum(label == "立即刷新" for label in labels) == 1
             assert sum("月总额度：" in label for label in labels) == 1
             assert any("最后成功更新" in label for label in labels) == stale
-            assert any("每周 " in label and ("2,626 / 60,000" if mode == "used" else
-                       "57,374 / 60,000") in label for label in labels)
+            assert any("每周 " in label and ("2,626 / 60,000 · 4.38%" if mode == "used" else
+                       "57,374 / 60,000 · 95.62%") in label for label in labels)
             assert not bar.canvas.bind("<Enter>") and not bar.canvas.bind("<Leave>")
             assert not bar.canvas.bind("<Button-1>")
             widths = []

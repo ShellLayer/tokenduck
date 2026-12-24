@@ -162,7 +162,7 @@ class KimiBillingTests(unittest.TestCase):
         bar.kimi_data = entries["kimi"]["data"]
         self.assertEqual(bar.kimi_data["reset_at"], BILLING)
         self.assertAlmostEqual(bar.kimi_data["windows"][0]["used_percent"], 1.28)
-        for mode, expected in (("remaining", [99, 98]), ("used", [1, 2])):
+        for mode, expected in (("remaining", [98.72, 98.08]), ("used", [1.28, 1.92])):
             bar.cfg["quota_display"] = mode
             rows = bar.subscription_sections(now=NOW)[1]["windows"]
             self.assertEqual([w["tag"] for w in rows], ["5h", "月"])

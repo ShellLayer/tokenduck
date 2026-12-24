@@ -61,6 +61,11 @@ class GlmRecoveryTests(unittest.TestCase):
              patch.object(app, "_urlopen", side_effect=TimeoutError()):
             weekly = app.fetch_zcode_quota()["windows"][0]
         self.assertEqual((weekly["amount_used"], weekly["amount_left"], weekly["amount"]), (215, 19784, 20000))
+        display = app._display_windows("zcode", {"windows": [weekly]})[0]
+        self.assertEqual(display["amount_used"], 216)
+        self.assertEqual(display["amount_used"] + display["amount_left"], display["amount"])
+        self.assertEqual(display["used_percent"], 1.08)
+        self.assertEqual(weekly["amount_used"], 215)
 
     def test_error_envelope_hides_message_and_keeps_rate_limit(self):
         response = {"code": "429", "msg": "private-fixture"}

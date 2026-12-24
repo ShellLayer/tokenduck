@@ -73,9 +73,12 @@ def main():
             assert not invalidate.called, "Unchanged layout caused native repaints"
         for attempt in range(10):
             bar.kimi_error = "temporary" if attempt % 2 == 0 else None
+            bar.kimi_data["windows"][0]["used_percent"] = 1.25 if attempt % 2 == 0 else 0
             bar.render()
             u.UpdateWindow(canvas.hwnd)
             ctypes.WinDLL("dwmapi").DwmFlush()
+            expected_text = "98.75%" if attempt % 2 == 0 else "100%"
+            assert canvas.itemcget(bar.seg_texts[1][0], "text") == expected_text
             assert canvas.screen_rect() == (left, top, right, bottom)
             assert pixel(point) == colorref(canvas.itemcget(item, "fill"))
         contexts = []
@@ -101,6 +104,7 @@ def main():
         print(json.dumps({"native_taskbar_child": True, "parent_raises_without_occlusion": len(pixels),
                           "unchanged_ticks_without_repaint": 30,
                           "error_recovery_without_geometry_changes": 10,
+                          "fixed_width_on_fractional_transitions": True,
                           "recovery_callbacks": 0, "foreground_unchanged": True,
                           "child_recreation_preserves_engine": True, "reopen_request_delivered": True,
                           "unshaded_background_pixel_unchanged": True, "blank_area_context_target": True,

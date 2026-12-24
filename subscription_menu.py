@@ -18,6 +18,14 @@ def number(value):
         return None
 
 
+def format_percent(value):
+    """Percentages supplied by the display model are already rounded to hundredths."""
+    n = number(value)
+    if n is None:
+        return "?"
+    return f"{int(n)}%" if n.is_integer() else f"{n:.2f}%"
+
+
 def reset_caption(reset_at, now):
     stamp = number(reset_at)
     if stamp is None or stamp <= 0:
@@ -128,7 +136,7 @@ def subscription_menu_rows(sections):
         rows.append((_menu_label(title + " · " + suffix), True))
         for window in months:
             percent = window.get("display_percent", window["remaining"])
-            line = "月总额度：%s %d%%" % (kind, percent)
+            line = f"月总额度：{kind} {format_percent(percent)}"
             detail = window.get("detail", "").removeprefix(kind+" ")
             if detail:
                 line += " · " + detail
@@ -143,7 +151,7 @@ def subscription_menu_rows(sections):
                 if window.get("tag") == "月":
                     continue
                 label = window["label"].removesuffix("额度")
-                percent = "%d%%" % window.get("display_percent", window["remaining"])
+                percent = format_percent(window.get("display_percent", window["remaining"]))
                 detail = window.get("detail", "").removeprefix(kind + " ")
                 if months:
                     label += " " + kind

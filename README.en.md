@@ -32,7 +32,7 @@ The classic palette uses Codex green, Kimi blue and GLM purple, as shown above. 
 
 The standard two columns show 5-hour and weekly quotas. Single windows and other combinations carry explicit period labels. A red percentage remains visible when a bar runs empty. Display settings preview the shared layout with sample readings at the current taskbar height.
 
-GLM details include exact 5-hour and weekly counts against their totals, with thousands separators. Counts follow remaining/used mode; missing counts are never estimated from rounded percentages.
+Whole percentages appear as `80%`, fractional percentages as `85.50%`. GLM uses counts to calculate percentages when available. If the reported integer counts add up to exactly one credit below the total, TokenDuck keeps the reported balance and displays total minus remaining as used, marked **折算** (derived). The cache retains the original counts.
 
 Kimi monthly percentages, counts and reset times follow the selected remaining/used mode. Code consumption remains an attribution within the monthly total. Failed refreshes keep the last reading and show the failure reason and last successful update in the menu. Codex expiry comes from the matching account, user and plan in the official local login snapshot, and is labeled accordingly. Missing or past snapshot dates show unknown or waiting-for-update states.
 

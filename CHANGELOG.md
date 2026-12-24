@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.6.2 — 2026-12-24
+
+- Show two decimal places for fractional percentages across the taskbar, preview and context menu. Reserve text width to keep columns stable as readings change.
+- Calculate GLM percentages from available counts. When integer counts fall exactly one credit short of the total, preserve the reported balance and label the complementary used count as derived. Keep the raw counts in the cache.
+
 ## 0.6.1 — 2026-12-24
 
 - Match Kimi's subscription page when choosing the monthly reset for an active monthly membership. Keep the billing lookup separate from quota polling and session recovery.

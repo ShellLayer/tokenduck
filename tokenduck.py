@@ -37,17 +37,18 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from datetime import datetime, timedelta, timezone
-from decimal import Decimal
+from decimal import Decimal, ROUND_HALF_UP
 
 from secure_store import CredentialStore, CredentialStoreError, protect_bytes, unprotect_bytes
-from subscription_menu import make_passive_window, native_menu_active, reset_caption, subscription_menu_rows
+from subscription_menu import (format_percent, make_passive_window, native_menu_active,
+                               reset_caption, subscription_menu_rows)
 from native_taskbar import TaskbarCanvas, request_open_settings
 from quota_errors import (ISSUE_LABELS, QuotaAuthError, QuotaRateLimitError, TemporaryQuotaError,
                           issue_kind, quota_http_error)
 from quota_colors import (PalettePicker, SCHEMES, blend as _blend, contrast_text_color as _contrast_text_color,
                           quota_palette as _quota_palette, valid_custom)
 
-APP_VERSION = "0.6.1"
+APP_VERSION = "0.6.2"
 RESOURCE_DIR = os.path.dirname(os.path.abspath(__file__))
 APP_DIR = os.path.dirname(sys.executable) if getattr(sys, "frozen", False) else RESOURCE_DIR
 # 敏感数据（登录令牌）统一放 %APPDATA%，避免桌面目录被 OneDrive 等网盘同步上云
@@ -1348,7 +1349,7 @@ def fetch_zcode_quota(timeout=15):
     used, limit = _num(tu.get("used")), _num(tu.get("limit"))
     remaining = _num(tu.get("remaining"))
     if used is not None and limit:
-        used_percent = round(used / limit * 100)
+        used_percent = used / limit * 100
         if remaining is None:
             remaining = limit - used
     else:
@@ -1444,7 +1445,7 @@ def _fetch_zcode_monitor(timeout=15, credential=None, *, allow_missing_endpoint=
             elif current is None and remaining is not None:
                 current = float(Decimal(str(usage)) - Decimal(str(remaining)))
         if pct is None and usage and current is not None:
-            pct = round(current / usage * 100)
+            pct = current / usage * 100
         if pct is None:
             continue
         reset = _num(x.get("nextResetTime"))
@@ -1517,11 +1518,7 @@ def fmt_countdown_short(reset_at, now=None):
 
 
 def _remain(used_percent):
-    """已用% → 余量%；数据缺失时返回 '?'。"""
-    n = _num(used_percent)
-    if n is not None:
-        return max(0, min(100, int(round(100 - n))))
-    return "?"
+    return quota_percent(used_percent)
 
 
 def quota_percent(used_percent, mode="remaining"):
@@ -1529,8 +1526,11 @@ def quota_percent(used_percent, mode="remaining"):
     used = _num(used_percent)
     if used is None:
         return "?"
-    value = used if mode == "used" else 100 - used
-    return max(0, min(100, int(round(value))))
+    # Round once in hundredths. The two display modes must always sum to 100%.
+    used = max(0, min(100, used))
+    hundredths = int((Decimal(str(used)) * 100).to_integral_value(rounding=ROUND_HALF_UP))
+    value = hundredths if mode == "used" else 10000 - hundredths
+    return value // 100 if value % 100 == 0 else value / 100
 
 
 def quota_timing(provider, window, mode="remaining", stale=False, now=None):
@@ -1596,6 +1596,30 @@ class RECT(ctypes.Structure):
                 ("right", ctypes.c_long), ("bottom", ctypes.c_long)]
 
 
+def _glm_display_window(window):
+    """Resolve display counts on a copy, including readings cached before v0.6.2."""
+    total = _num(window.get("amount"))
+    left = _num(window.get("amount_left"))
+    used = _num(window.get("amount_used"))
+    if total is None or total <= 0 or (left is None and used is None):
+        return window
+    if any(n < 0 or n > total for n in (left, used) if n is not None):
+        return window
+    limit = Decimal(str(total))
+    if left is None:
+        left = float(limit - Decimal(str(used)))
+    difference = limit - Decimal(str(left))
+    if used is not None and difference != Decimal(str(used)):
+        if not (total.is_integer() and left.is_integer() and used.is_integer()
+                and difference - Decimal(str(used)) == 1):
+            return window
+        # Keep the service's available balance. A one-credit shortfall is an estimate,
+        # so identify the derived used count in the menu and preserve the raw response.
+        window = dict(window, derived_used=True)
+    return dict(window, amount_left=left, amount_used=float(difference),
+                used_percent=float(difference * 100 / limit))
+
+
 def _display_windows(provider, data):
     """统一文字、进度条与倒计时的数据，过滤缺失值时保持三者对齐。"""
     if not isinstance(data, dict):
@@ -1609,6 +1633,11 @@ def _display_windows(provider, data):
     for win in windows:
         if not isinstance(win, dict):
             continue
+        if provider == "zcode":
+            if win.get("tag", "月") == "月" and win.get("amount") is None:
+                win = dict(win, amount=data.get("limit"), amount_used=data.get("used"),
+                           amount_left=data.get("remaining"))
+            win = _glm_display_window(win)
         pct = _num(win.get("used_percent"))
         if pct is None:
             continue
@@ -1623,8 +1652,9 @@ def _display_windows(provider, data):
     if not valid and provider == "zcode":
         pct = _num(data.get("used_percent"))
         if pct is not None:
-            valid.append({"tag": "月", "used_percent": pct,
-                          "reset_at": data.get("reset_at")})
+            valid.append(_glm_display_window({"tag": "月", "used_percent": pct, "reset_at": data.get("reset_at"),
+                                              "amount": data.get("limit"), "amount_left": data.get("remaining"),
+                                              "amount_used": data.get("used")}))
     return valid
 
 
@@ -1872,7 +1902,7 @@ class QuotaMeter:
                 pct = w.get("used_percent")
                 if not isinstance(pct, (int, float)):
                     continue
-                parts.append("%s%s" % (w["tag"], quota_percent(pct, self.quota_display())))
+                parts.append(f'{w["tag"]}{quota_percent(pct, self.quota_display())}')
                 rems.append(100 - pct)
                 reset = _num(w.get("reset_at"))
                 if reset is not None and reset > 0:
@@ -1936,11 +1966,15 @@ class QuotaMeter:
         # Reserve the stale mark so that a refresh failure never shifts the columns.
         self.label_w = max(self.font_top.measure(label) for label in ("codex*", "kimi*", "zcode*"))
         timer_w = max(self.font_cd.measure(text) for text in ("23h59m", "31d23h", "待刷新", "<1m"))
-        self.seg_w = max(70, self.font_seg.measure("100%") + timer_w + 6)
+        # Reserve fixed space for the widest percentage even when today's reading is integral.
+        widest_digit = max("0123456789", key=self.font_seg.measure)
+        pair = widest_digit * 2
+        widest = max(("100%", f"{pair}.{pair}%"), key=self.font_seg.measure)
+        self.seg_w = max(70, self.font_seg.measure(widest) + timer_w + 6)
         now = time.time()
         for windows in self.seg_windows:
             for window in windows:
-                value_w = self.font_seg.measure(_taskbar_prefix(windows, window) + "100%")
+                value_w = self.font_seg.measure(_taskbar_prefix(windows, window) + widest)
                 # Unusual long reset periods still have to fit when the displayed hour changes.
                 stamp = _num(window.get("reset_at"))
                 days = int((stamp - now) / 86400) if stamp is not None and stamp > now else 0
@@ -2023,7 +2057,7 @@ class QuotaMeter:
                 left = zone_x + (self.seg_w + 3) * j
                 right = left + slot_w
                 self.canvas.coords(pct, left, y_text)
-                value_text = _taskbar_prefix(windows, window) + f"{value}%"
+                value_text = _taskbar_prefix(windows, window) + format_percent(value)
                 self.canvas.itemconfig(pct, text=value_text, state="normal", fill=value_ink)
                 timing = quota_timing(provider, window, mode, bool(error), now)[0]
                 if error and len(windows) == 1:
@@ -2074,8 +2108,8 @@ class MeterPreview(QuotaMeter):
         now = time.time()
         self.data = {"rate_limit": {"primary_window": {
             "used_percent": 18, "limit_window_seconds": 604800, "reset_at": now + 267000}}}
-        self.kimi_data = {"windows": [{"tag": "5h", "used_percent": 4, "reset_at": now + 16500},
-                                      {"tag": "w", "used_percent": 26, "reset_at": now + 435700}]}
+        self.kimi_data = {"windows": [{"tag": "5h", "used_percent": 4.25, "reset_at": now + 16500}],
+                          "used_ratio": .145, "reset_at": now + 435700}
         self.zcode_data = {"windows": [{"tag": "5h", "used_percent": 21},
                                        {"tag": "w", "used_percent": 37, "reset_at": now + 374700}]}
         self.tray = tk.Label(self.strip, text="12:00", bg=self.bg, fg=self.fg, padx=8)
@@ -2397,6 +2431,8 @@ class TokenDuck(QuotaMeter):
                             0, float(Decimal(str(amount)) - Decimal(str(left))))
                     formatter = _fmt_exact_amount if provider == "zcode" else _fmt_amount
                     row["detail"] = "%s %s / %s" % (kind, formatter(selected), formatter(amount))
+                    if mode == "used" and win.get("derived_used"):
+                        row["detail"] += "（折算）"
                 rows.append(row)
             credits = (data.get("credits") or {}) if provider == "codex" else {}
             if credits.get("has_credits") and _num(credits.get("balance")) is not None:
@@ -2418,7 +2454,7 @@ class TokenDuck(QuotaMeter):
             code_ratio = _num(data.get("code_used_ratio")) if provider == "kimi" else None
             if code_ratio is not None and code_ratio > 0:
                 # 这是消耗来源占比，不是可独立取补数的 Kimi Code 额度。
-                attribution = "其中 Kimi Code 消耗月总额度的 %d%%" % round(code_ratio * 100)
+                attribution = "其中 Kimi Code 消耗月总额度的 " + format_percent(quota_percent(code_ratio * 100, "used"))
                 month_row = next((row for row in rows if row["tag"] == "月"), None)
                 if month_row is not None:
                     month_row["footnote"] = attribution
@@ -3345,7 +3381,18 @@ def self_check():
             bar.cfg["quota_display"] = "used"
             bar.update_menu_details()
             report["glm_exact_used_counts_visible"] = all(any(text in label for label in menu_labels())
-                for text in ("GLM / ZCode · 已用", "0 / 12,000 · 0%", "2,626 / 60,000 · 4%"))
+                for text in ("GLM / ZCode · 已用", "0 / 12,000 · 0%", "2,626 / 60,000 · 4.38%"))
+            bar.zcode_data["windows"][1].update(amount_used=2625)
+            bar.kimi_data.update(used_ratio=.145, code_used_ratio=.0025)
+            bar.render()
+            bar.update_menu_details()
+            report["glm_weekly_shortfall_reconciled"] = (
+                any("2,626 / 60,000（折算） · 4.38%" in label for label in menu_labels())
+                and bar.canvas.itemcget(bar.seg_texts[2][1], "text") == "4.38%"
+                and bar.zcode_data["windows"][1]["amount_used"] == 2625)
+            report["fractional_menu_precision"] = (
+                any("已用 14.50%" in label for label in menu_labels())
+                and any("消耗月总额度的 0.25%" in label for label in menu_labels()))
             bar.cfg["quota_display"] = "remaining"
             bar.zcode_data = {"windows": [
                 {"tag": "5h", "used_percent": 0, "amount": 100, "amount_left": 100},

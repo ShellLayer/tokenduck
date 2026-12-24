@@ -214,8 +214,8 @@ class SubscriptionMenuTests(unittest.TestCase):
         bar.zcode_data = {"windows": [
             {"tag": "5h", "used_percent": 0, "amount": 12000, "amount_left": 12000},
             {"tag": "w", "used_percent": 4, "amount": 60000, "amount_left": 57374}]}
-        for mode, kind, first, second in (("remaining", "剩余", "12,000 / 12,000 · 100%", "57,374 / 60,000 · 96%"),
-                                          ("used", "已用", "0 / 12,000 · 0%", "2,626 / 60,000 · 4%")):
+        for mode, kind, first, second in (("remaining", "剩余", "12,000 / 12,000 · 100%", "57,374 / 60,000 · 95.62%"),
+                                          ("used", "已用", "0 / 12,000 · 0%", "2,626 / 60,000 · 4.38%")):
             with self.subTest(mode=mode):
                 bar.cfg = dict(app.DEFAULT_CONFIG, quota_display=mode)
                 text = self.menu_text(bar)
@@ -246,7 +246,7 @@ class SubscriptionMenuTests(unittest.TestCase):
         bar.cfg = dict(app.DEFAULT_CONFIG, quota_display="used")
         bar.zcode_data = {"windows": [{"tag": "月", "used_percent": 20, "amount": 60000,
                                        "amount_left": 47654.375, "amount_used": 12345.625}]}
-        self.assertIn("月总额度：已用 20% · 12,345.625 / 60,000", self.menu_text(bar))
+        self.assertIn("月总额度：已用 20.58% · 12,345.625 / 60,000", self.menu_text(bar))
 
     def test_glm_cached_counts_keep_stale_status(self):
         bar = sample_bar()
