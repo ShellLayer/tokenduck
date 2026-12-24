@@ -47,7 +47,7 @@ from quota_errors import (ISSUE_LABELS, QuotaAuthError, QuotaRateLimitError, Tem
 from quota_colors import (PalettePicker, SCHEMES, blend as _blend, contrast_text_color as _contrast_text_color,
                           quota_palette as _quota_palette, valid_custom)
 
-APP_VERSION = "0.6.0"
+APP_VERSION = "0.6.1"
 RESOURCE_DIR = os.path.dirname(os.path.abspath(__file__))
 APP_DIR = os.path.dirname(sys.executable) if getattr(sys, "frozen", False) else RESOURCE_DIR
 # 敏感数据（登录令牌）统一放 %APPDATA%，避免桌面目录被 OneDrive 等网盘同步上云
@@ -421,8 +421,9 @@ KIMI_WEB_CRED_PATH = os.path.join(DATA_DIR, "kimi_web.json")
 # 网页版“订阅-额度”页的数据接口（connect-RPC，JSON over POST）。
 # 鉴权用 kimi.com 网页登录态（浏览器 localStorage 的 access_token / refresh_token）；
 # kimi CLI 的 OAuth token 与此网关不兼容（签名算法不同，401），不能混用。
-KIMI_QUOTA_URL = ("https://www.kimi.com/apiv2/kimi.gateway.membership.v2"
-                  ".MembershipService/GetSubscriptionStats")
+_KIMI_MEMBERSHIP = "https://www.kimi.com/apiv2/kimi.gateway.membership.v2.MembershipService/"
+KIMI_QUOTA_URL = _KIMI_MEMBERSHIP + "GetSubscriptionStats"
+KIMI_SUBSCRIPTION_URL = _KIMI_MEMBERSHIP + "GetSubscription"
 # 以下 RPC 都在 auth.kimi.com（网页版 AuthService；字段用蛇形命名也能解析）
 KIMI_WEB_REFRESH_URL = ("https://auth.kimi.com/api/account.gateway.v1"
                         ".AuthService/RefreshToken")
@@ -783,7 +784,7 @@ def _parse_kimi_api_quota(data):
     def ratio_entry(*keys):
         entry = next((usages[k] for k in keys if isinstance(usages.get(k), dict)), {})
         ratio = _num(entry.get("used_ratio", entry.get("usedRatio")))
-        reset = _timestamp(entry.get("reset_time") or entry.get("resetAt"))
+        reset = _timestamp(entry.get("reset_time") or entry.get("resetTime") or entry.get("resetAt"))
         return ratio, reset
 
     wins = {}
@@ -791,7 +792,7 @@ def _parse_kimi_api_quota(data):
                              (("limit_7d", "limit7d"), "w", 604800)):
         ratio, reset = ratio_entry(*keys)
         if ratio is not None:
-            wins[tag] = {"tag": tag, "used_percent": round(ratio * 100),
+            wins[tag] = {"tag": tag, "used_percent": ratio * 100,
                          "reset_at": reset, "secs": secs}
 
     def counter_window(detail, tag, secs):
@@ -805,7 +806,7 @@ def _parse_kimi_api_quota(data):
             used = total - left
         if used is None:
             return None
-        return {"tag": tag, "used_percent": round(used / total * 100),
+        return {"tag": tag, "used_percent": used / total * 100,
                 "reset_at": _timestamp(detail.get("resetTime") or
                                         detail.get("reset_at")),
                 "secs": secs, "amount": total,
@@ -836,8 +837,8 @@ def _parse_kimi_api_quota(data):
         if win:
             wins[tag] = win
 
-    monthly, month_reset = ratio_entry("limit_month_total", "month_total", "monthTotal")
-    code_monthly, _ = ratio_entry("limit_month_code", "month_code", "monthCode")
+    monthly, month_reset = ratio_entry("limit_month_total", "limitMonthTotal", "month_total", "monthTotal")
+    code_monthly, _ = ratio_entry("limit_month_code", "limitMonthCode", "month_code", "monthCode")
     # usage 是旧套餐的周额度；即使 limits 已有短窗口，也必须单独读取。
     if monthly is None or "w" in wins:
         weekly = counter_window(data.get("usage"), "w", 604800)
@@ -886,7 +887,69 @@ def _bind_kimi_web(timeout=15, expected_user=None, *, replace_account=False,
     return cred
 
 
+def _kimi_billing_reset(response, now):
+    """Match the subscription page's active monthly plan rule."""
+    if not isinstance(response, dict) or not isinstance(response.get("subscription"), dict):
+        raise ValueError("Missing subscription")
+    subscription = response["subscription"]
+    goods = subscription.get("goods")
+    if not isinstance(goods, dict):
+        raise ValueError("Missing subscription goods")
+    cycle = goods.get("billingCycle") or goods.get("billing_cycle")
+    if not isinstance(cycle, dict):
+        return None
+    if (subscription.get("status") != "SUBSCRIPTION_STATUS_ACTIVE" or
+            cycle.get("timeUnit", cycle.get("time_unit")) != "TIME_UNIT_MONTH"):
+        return None
+    # Kimi's membership enum uses FREE=10. Higher tiers follow the monthly billing boundary.
+    level = goods.get("membershipLevel", goods.get("membership_level"))
+    if isinstance(level, str):
+        eligible = level.removeprefix("LEVEL_") in (
+            "FREE_FRESHMAN", "TRIAL", "BASIC", "INTERMEDIATE", "ADVANCED", "STANDARD", "PLUS", "PREMIUM", "ELITE")
+    else:
+        eligible = isinstance(level, int) and level > 10
+    if not eligible:
+        return None
+    billing = _timestamp(subscription.get("nextBillingTime") or subscription.get("next_billing_time"))
+    if billing is None or billing <= now or billing > 253402300799:
+        raise ValueError("No upcoming billing date")
+    return billing
+
+
+class _KimiBillingCache:
+    """Single in-memory entry. The provider lock serializes reads and account changes."""
+    def __init__(self):
+        self.key = None
+        self.billing = None
+        self.check_after = 0
+
+    def reset(self, cred, balance, quota, timeout):
+        expiry = quota["reset_at"]
+        user = cred.get("_user") or _jwt_user(cred["access_token"])
+        if not user:
+            return expiry
+        key = (user, balance.get("id"), expiry, quota.get("level"))
+        now = time.time()
+        if self.key != key or (self.billing is not None and self.billing <= now):
+            self.key, self.billing, self.check_after = key, None, 0
+        if time.monotonic() < self.check_after or timeout <= 0:
+            return self.billing or expiry
+        try:
+            response = _connect_post(KIMI_SUBSCRIPTION_URL, {}, cred["access_token"], min(3, timeout))
+            self.billing = _kimi_billing_reset(response, time.time())
+        except (OSError, http.client.HTTPException, RuntimeError, ValueError, OverflowError, RecursionError):
+            # An optional lookup cannot invalidate a successful quota read or trigger login recovery.
+            self.check_after = time.monotonic() + 300
+        else:
+            self.check_after = time.monotonic() + 3600
+        return self.billing if self.billing is not None and self.billing > time.time() else expiry
+
+
+_kimi_billing_cache = _KimiBillingCache()
+
+
 def _read_kimi_web_quota(cred, timeout):
+    deadline = time.monotonic() + timeout
     try:
         data = _connect_post(KIMI_QUOTA_URL, {}, cred["access_token"], timeout)
     except urllib.error.HTTPError as exc:
@@ -897,7 +960,11 @@ def _read_kimi_web_quota(cred, timeout):
         raise TemporaryQuotaError("Kimi 额度服务暂时无法连接，请稍后重试。") from exc
     except ValueError as exc:
         raise RuntimeError("Kimi 额度响应格式异常。") from exc
-    return _parse_kimi_web_quota(data, cred["access_token"])
+    quota = _parse_kimi_web_quota(data, cred["access_token"])
+    if quota["used_ratio"] is not None:
+        balance = data.get("subscriptionBalance") or data.get("subscription_balance")
+        quota["reset_at"] = _kimi_billing_cache.reset(cred, balance, quota, deadline - time.monotonic())
+    return quota
 
 
 def _fetch_kimi_by_web(timeout=15):
@@ -980,7 +1047,7 @@ def _parse_kimi_web_quota(data, access_token=""):
             ratio = 0.0
         if ratio is None:
             continue
-        wins.append({"tag": tag, "used_percent": round(ratio * 100),
+        wins.append({"tag": tag, "used_percent": ratio * 100,
                      "reset_at": wreset, "secs": secs})
 
     bal = data.get("subscriptionBalance") or data.get("subscription_balance")
@@ -3188,6 +3255,13 @@ def self_check():
     try:
         sample = b"TokenDuck synthetic credential self-check"
         report["user_encryption"] = unprotect_bytes(protect_bytes(sample)) == sample
+        reset = time.time() + 86400
+        plan = {"subscription": {"status": "SUBSCRIPTION_STATUS_ACTIVE", "nextBillingTime": reset,
+                                "goods": {"membershipLevel": "LEVEL_PLUS",
+                                          "billingCycle": {"timeUnit": "TIME_UNIT_MONTH"}}}}
+        report["kimi_monthly_billing_boundary"] = _kimi_billing_reset(plan, time.time()) == reset
+        info = _parse_kimi_web_quota({"ratelimitCode5h": {"ratio": .0125}})
+        report["kimi_fractional_usage"] = info["windows"][0]["used_percent"] == 1.25
         request = urllib.request.Request(USAGE_URL, headers={"Authorization": "Bearer synthetic"})
         try:
             _SameOriginRedirect().redirect_request(request, None, 302, "redirect", {}, "https://example.invalid/")

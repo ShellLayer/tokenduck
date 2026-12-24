@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.6.1 — 2026-12-24
+
+- Match Kimi's subscription page when choosing the monthly reset for an active monthly membership. Keep the billing lookup separate from quota polling and session recovery.
+- Retain fractional Kimi usage through parsing and caching. Support additional Kimi Code response spellings and preserve the existing taskbar and menu formats.
+- Cover billing lookup failures, account and cycle transitions, and GLM responses with independently reported used and remaining counts.
+
 ## 0.6.0 — 2026-12-12
 
 - Labeled single and unusual quota windows, kept progress bars visible at larger font sizes and made depleted percentages visible in red. Added a live settings preview using sample data and the taskbar layout.

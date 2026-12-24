@@ -54,6 +54,14 @@ class GlmRecoveryTests(unittest.TestCase):
                 read.assert_called_once()
         self.decrypt.assert_not_called()
 
+    def test_explicit_glm_counts_survive_a_one_unit_discrepancy(self):
+        data = {"code": 200, "data": {"limits": [{"unit": 6, "number": 1, "percentage": 1,
+                "usage": 20000, "currentValue": 215, "remaining": 19784}]}}
+        with patch.object(app, "_read_quota_json", return_value=data), \
+             patch.object(app, "_urlopen", side_effect=TimeoutError()):
+            weekly = app.fetch_zcode_quota()["windows"][0]
+        self.assertEqual((weekly["amount_used"], weekly["amount_left"], weekly["amount"]), (215, 19784, 20000))
+
     def test_error_envelope_hides_message_and_keeps_rate_limit(self):
         response = {"code": "429", "msg": "private-fixture"}
         with patch.object(app, "_read_quota_json", return_value=response), self.assertRaises(RuntimeError) as error:
