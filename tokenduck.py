@@ -14,6 +14,7 @@
 """
 
 import base64
+import copy
 import ctypes
 import faulthandler
 import getpass
@@ -43,12 +44,13 @@ from secure_store import CredentialStore, CredentialStoreError, protect_bytes, u
 from subscription_menu import (format_percent, make_passive_window, native_menu_active,
                                reset_caption, subscription_menu_rows)
 from native_taskbar import TaskbarCanvas, request_open_settings
+from network_route import QuotaProxyHandler, network_signature, proxy_address
 from quota_errors import (ISSUE_LABELS, QuotaAuthError, QuotaRateLimitError, TemporaryQuotaError,
                           issue_kind, quota_http_error)
 from quota_colors import (PalettePicker, SCHEMES, blend as _blend, contrast_text_color as _contrast_text_color,
                           quota_palette as _quota_palette, valid_custom)
 
-APP_VERSION = "0.6.2"
+APP_VERSION = "0.7.0"
 RESOURCE_DIR = os.path.dirname(os.path.abspath(__file__))
 APP_DIR = os.path.dirname(sys.executable) if getattr(sys, "frozen", False) else RESOURCE_DIR
 # 敏感数据（登录令牌）统一放 %APPDATA%，避免桌面目录被 OneDrive 等网盘同步上云
@@ -73,6 +75,8 @@ AUTH_PATH = os.path.join(
 USAGE_URL = "https://chatgpt.com/backend-api/wham/usage"
 
 DEFAULT_CONFIG = {
+    "network_mode": "auto",
+    "proxy_address": "",
     "interval_minutes": 5,   # 自动刷新间隔
     "offset_x": 8,           # 与托盘图标区间的像素间距
     "font_size": 9,          # 上限；任务栏放不下三行时会自动缩小
@@ -156,6 +160,11 @@ def _migrate_config_key(config, source):
 def save_config(config):
     """公开设置不保存 key 或令牌。"""
     safe = {k: config.get(k, value) for k, value in DEFAULT_CONFIG.items()}
+    if safe["proxy_address"]:
+        try:
+            safe["proxy_address"] = proxy_address(safe["proxy_address"])
+        except ValueError:
+            safe["proxy_address"] = ""
     os.makedirs(DATA_DIR, exist_ok=True)
     temporary = CONFIG_PATH + ".tmp"
     with open(temporary, "w", encoding="utf-8") as f:
@@ -213,11 +222,24 @@ def load_config():
     cfg.pop("kimi_api_key", None)
     if not isinstance(cfg.get("allow_browser_import"), bool):
         cfg["allow_browser_import"] = False
+    if cfg["network_mode"] not in ("auto", "direct", "custom"):
+        cfg["network_mode"] = "auto"
+    try:
+        cfg["proxy_address"] = proxy_address(cfg["proxy_address"])
+    except ValueError:
+        cfg["proxy_address"] = ""
     return cfg
 
 
 _QUOTA_HOSTS = {"chatgpt.com", "www.kimi.com", "auth.kimi.com", "api.kimi.com",
                 "zcode.z.ai", "open.bigmodel.cn", "api.z.ai"}
+_network_route = ("auto", "")
+
+
+def _configure_network(cfg):
+    global _network_route
+    mode = cfg.get("network_mode", "auto")
+    _network_route = (mode, cfg.get("proxy_address", "") if mode == "custom" else "")
 
 
 class _SameOriginRedirect(urllib.request.HTTPRedirectHandler):
@@ -235,7 +257,10 @@ def _urlopen(request, timeout=15):
             parsed.username is not None or parsed.password is not None or parsed.port not in (None, 443)):
         raise RuntimeError("已阻止向非官方或不安全的地址发送凭证")
     try:
-        return urllib.request.build_opener(_SameOriginRedirect()).open(request, timeout=timeout)
+        # A CONNECT tunnel mutates Request.host. Every retry needs the original destination.
+        handler = QuotaProxyHandler(*_network_route)
+        opener = urllib.request.build_opener(handler, _SameOriginRedirect())
+        return opener.open(copy.copy(request), timeout=timeout)
     except urllib.error.HTTPError as e:
         e.close()
         raise
@@ -2236,6 +2261,7 @@ class TokenDuck(QuotaMeter):
         self._refresh_pending = set()
         self._state_lock = threading.Lock()
         self._reset_checks = {}
+        self._network_retries = {}
         self._cache_lock = threading.RLock()
 
     def _accept_quota(self, provider, data, *, new_connection=False):
@@ -2249,6 +2275,7 @@ class TokenDuck(QuotaMeter):
             setattr(self, data_field, data)
             setattr(self, error_field, None)
             self.last_success[provider] = now
+            self._network_retries.pop(provider, None)
             if next_reset is not None:
                 self._reset_checks[provider] = next_reset
             else:
@@ -2272,6 +2299,12 @@ class TokenDuck(QuotaMeter):
                 setattr(self, _ACCOUNT_FIELDS[provider][1], message)
                 self.last_issues[provider] = {"kind": kind, "at": time.time()}
                 self._reset_checks.pop(provider, None)
+                if kind == "temporary":
+                    previous = self._network_retries.get(provider, (0, 0))[1]
+                    delay = min(60, max(5, previous * 2))
+                    self._network_retries[provider] = (time.monotonic() + delay, delay)
+                else:
+                    self._network_retries.pop(provider, None)
             _dbg("%s 获取失败: %s" % (provider, type(exc).__name__))
             return kind
 
@@ -2325,6 +2358,7 @@ class TokenDuck(QuotaMeter):
             self.last_success.pop(provider, None)
             self.last_issues.pop(provider, None)
             self._reset_checks.pop(provider, None)
+            self._network_retries.pop(provider, None)
 
     def _check_one(self, provider, *, new_login=False):
         with self._provider_locks[provider]:
@@ -2377,16 +2411,37 @@ class TokenDuck(QuotaMeter):
         if due:
             self._schedule_refresh(due)
 
+    def _recover_network(self, now, changed=False):
+        with self._state_lock:
+            if changed:
+                # A route change is not a reason to replay rejected credentials or rate-limited reads.
+                due = [p for p, fields in _ACCOUNT_FIELDS.items() if not getattr(self, fields[1])
+                       or self.last_issues.get(p, {}).get("kind") not in ("auth", "rate")]
+            else:
+                due = [p for p, (deadline, _) in self._network_retries.items() if deadline <= now]
+            for p in due:
+                if p in self._network_retries:
+                    self._network_retries[p] = (float("inf"), self._network_retries[p][1])
+        if due:
+            self._schedule_refresh(due)
+
     def poll_loop(self):
-        while not self.stop_event.is_set():
-            self.refresh_now()
-            started = time.monotonic()
-            while not self.stop_event.is_set():
-                remaining = max(1, int(self.cfg["interval_minutes"])) * 60 - (time.monotonic() - started)
-                if remaining <= 0:
-                    break
+        previous = network_signature(_network_route)
+        started = checked = time.monotonic()
+        self.refresh_now()
+        while not self.stop_event.wait(1):
+            now = time.monotonic()
+            changed = False
+            if now - checked >= 3 or previous[0] != _network_route:
+                current = network_signature(_network_route)
+                changed = current != previous
+                previous, checked = current, now
+            if now - started >= max(1, self.cfg["interval_minutes"]) * 60:
+                self.refresh_now()
+                started = now
+            else:
+                self._recover_network(now, changed)
                 self._check_resets(time.time())
-                self.stop_event.wait(min(1, remaining))
 
     # ---------- 显示 ----------
 
@@ -3082,9 +3137,42 @@ class TokenDuck(QuotaMeter):
                 token = variable.trace_add("write", lambda *_, k=key, low=lo, high=hi: adjust(k, low, high))
                 traces.append((variable, token))
 
+        network = tk.StringVar(window, value=self.cfg["network_mode"])
+        address = tk.StringVar(window, value=self.cfg["proxy_address"])
+        ttk.Label(panel, text="网络连接").grid(row=10, column=0, sticky="w", pady=(9, 4))
+        routing = ttk.Frame(panel)
+        routing.grid(row=10, column=1, sticky="e", pady=(9, 4))
+        ttk.Label(panel, text="HTTP 代理地址").grid(row=11, column=0, sticky="w", pady=4)
+        entry = self._proxy_entry = ttk.Entry(panel, textvariable=address, width=26)
+        entry.grid(row=11, column=1, sticky="e")
+        hint = ttk.Label(panel, width=48)
+        hint.grid(row=12, column=0, columnspan=2, sticky="w", pady=(2, 0))
+
+        def update_network():
+            choice = network.get()
+            entry.state(["!disabled"] if choice == "custom" else ["disabled"])
+            hint.configure(text={"auto": "跟随 Windows 代理设置，换网后自动刷新。",
+                                 "direct": "直接连接各平台的额度服务。",
+                                 "custom": "填写主机和端口，例如 127.0.0.1:7890。"}[choice])
+
+        self._network_buttons = {}
+        for key, label in (("auto", "自动"), ("direct", "直连"), ("custom", "指定代理")):
+            button = ttk.Radiobutton(routing, variable=network, value=key, text=label,
+                                     style="Quota.Toolbutton", command=update_network)
+            button.pack(side="left", padx=(4, 0))
+            self._network_buttons[key] = button
+        update_network()
+
         def apply():
             settings = dict(self.cfg, quota_display=mode.get(), palette=picker.scheme.get(),
-                            custom_colors=list(picker.custom))
+                            custom_colors=list(picker.custom), network_mode=network.get())
+            if network.get() == "custom":
+                try:
+                    settings["proxy_address"] = proxy_address(address.get())
+                except ValueError:
+                    messagebox.showinfo("请检查代理", "请输入主机和端口，如 127.0.0.1:7890。请勿填写密码。", parent=window)
+                    entry.focus_set()
+                    return
             for key, label, _, lo, hi in fields:
                 try:
                     n = int(values[key].get())
@@ -3100,6 +3188,7 @@ class TokenDuck(QuotaMeter):
                 messagebox.showerror("未能保存", "无法写入本机设置，请稍后重试。", parent=window)
                 return
             self.cfg.update(settings)
+            _configure_network(settings)
             window.destroy()
             self.render()
 
@@ -3111,7 +3200,7 @@ class TokenDuck(QuotaMeter):
                 self._settings_preview = None
 
         footer = ttk.Frame(panel)
-        footer.grid(row=10, column=0, columnspan=2, sticky="e", pady=(12, 0))
+        footer.grid(row=13, column=0, columnspan=2, sticky="e", pady=(12, 0))
         ttk.Button(footer, text="取消", command=window.destroy).pack(side="left", padx=(0, 6))
         self._settings_save_button = ttk.Button(footer, text="保存并应用", command=apply)
         self._settings_save_button.pack(side="left")
@@ -3426,6 +3515,11 @@ def self_check():
                 any("额外点数余额：20" in s for s in labels) and any("订阅到期：" in s for s in labels))
             report["codex_subscription_expiry_visible"] = any("订阅到期（登录记录）：" in s for s in labels)
             bar.show_display_settings(hidden=True)
+            report["automatic_network_default"] = (bar._network_buttons["auto"].instate(["selected"])
+                                                   and bar._proxy_entry.instate(["disabled"]))
+            bar._network_buttons["custom"].invoke()
+            report["custom_proxy_editable"] = bar._proxy_entry.instate(["!disabled"])
+            bar._network_buttons["auto"].invoke()
             choices = bar._settings_mode_buttons
             choices["used"].invoke()
             used_selected = choices["used"].instate(["selected"]) and not choices["remaining"].instate(["selected"])
@@ -3486,6 +3580,8 @@ def main():
         else:
             messagebox.showerror("TokenDuck · 连接保护", message)
         return
+    cfg = load_config()
+    _configure_network(cfg)
     # --once：无窗口单次拉取，打印三家数据（调试接口/凭证用）
     if "--once" in sys.argv:
         out = {}
@@ -3514,7 +3610,6 @@ def main():
             write_autostart()
         except OSError:
             _dbg("无法同步开机启动路径，继续本次启动", force=True)
-    cfg = load_config()
     bar = TokenDuck(cfg)
     if open_accounts_at_start(sys.argv[1:], bar.last_success):
         bar.root.after(200, bar.show_account_settings)

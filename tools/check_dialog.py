@@ -207,6 +207,11 @@ def main():
             bar._settings_fields["offset_x"].set("12" if mode == "used" else "4")
             assert preview.cfg["offset_x"] in (12, 4)
             assert preview.canvas.winfo_ismapped()
+            assert bar._network_buttons["auto"].instate(["selected"])
+            for choice in ("direct", "custom", "auto"):
+                bar._network_buttons[choice].invoke()
+                assert bar._network_buttons[choice].instate(["selected"])
+                assert bar._proxy_entry.instate(["!disabled"] if choice == "custom" else ["disabled"])
 
         def save():
             assert bar._render_pending
@@ -222,19 +227,31 @@ def main():
                 picker.swatches[0].invoke()
             assert picker.scheme.get() == "custom" and picker.custom[0] == chosen
             assert bar.cfg == app.DEFAULT_CONFIG
+            bar._network_buttons["custom"].invoke()
+            bar._proxy_entry.insert(0, "http://127.0.0.1:8123")
             assert preview.canvas.itemcget(preview.bars[0][0][1], "fill") == quota_palette(
                 bar.bg, "custom", picker.custom)["providers"][0]
             end_watch("settings")
             bar._settings_save_button.invoke()
             cfg = app.load_config()
+            assert (cfg["network_mode"], cfg["proxy_address"]) == ("custom", "127.0.0.1:8123")
+            assert app._network_route == ("custom", "127.0.0.1:8123")
             assert cfg["data_font_size"] == 14 and cfg["offset_x"] == 12
             assert cfg["quota_display"] == "used" and cfg["palette"] == "custom" and cfg["custom_colors"][0] == chosen
             assert not bar._settings_window.winfo_exists()
             bar.show_display_settings(hidden=True)
+            assert bar._network_buttons["custom"].instate(["selected"])
+            bar._network_buttons["auto"].invoke()
             assert bar._settings_palette.choices["custom"].instate(["selected"])
             bar._settings_palette.choices["coast"].invoke()
             bar._settings_window.destroy()
             assert bar.cfg["palette"] == cfg["palette"] == app.load_config()["palette"]
+            assert app.load_config()["network_mode"] == "custom"
+            bar.show_display_settings(hidden=True)
+            bar._network_buttons["auto"].invoke()
+            bar._settings_save_button.invoke()
+            assert app._network_route == ("auto", "")
+            assert app.load_config()["network_mode"] == "auto"
             bar.root.after(300, open_accounts)
 
         def open_accounts():
@@ -297,6 +314,7 @@ def main():
             assert not errors, errors
             processes.Popen.assert_not_called()
             print(json.dumps({"visible_settings_operated": True, "visible_accounts_checked": True,
+                              "network_modes_save_cancel_and_restore": True,
                               "keyboard_connection_menu_stable": True, "glm_explicit_destination": True,
                               "palette_preview_save_cancel_and_native_bar": True,
                               "single_provider_busy_to_verified_in_open_dialog": True,

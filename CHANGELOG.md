@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.7.0 — 2026-12-26
+
+- Added automatic Windows proxy selection, direct connections and an explicit HTTP CONNECT proxy. Automatic mode is the default for upgrades and fresh installs. Inherited proxy environment variables no longer determine the route.
+- Detect changes in local network addresses and Windows proxy configuration. Retry temporarily unavailable providers after 5 to 60 seconds while keeping the last readings visible. Authentication failures and rate limits stay on the normal refresh schedule.
+
 ## 0.6.2 — 2026-12-24
 
 - Show two decimal places for fractional percentages across the taskbar, preview and context menu. Reserve text width to keep columns stable as readings change.

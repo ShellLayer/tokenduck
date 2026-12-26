@@ -40,6 +40,8 @@ GLM's 5-hour quota recovers dynamically. If the API omits the next recovery time
 
 ## Account connections
 
+Open **显示与刷新设置…** to choose a network mode. The default **自动** follows Windows proxy settings and ignores inherited proxy environment variables. **直连** connects directly. **指定代理** uses an HTTP CONNECT proxy such as `127.0.0.1:7890`. Network changes trigger a refresh. Temporary failures retry with increasing delays of up to one minute.
+
 | Service | Connection |
 | --- | --- |
 | Codex / ChatGPT | Verify the local session. First-time users can confirm official sign-in. For an existing login, use the official client to switch accounts or sign in again. |
