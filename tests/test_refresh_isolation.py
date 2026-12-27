@@ -99,6 +99,8 @@ class RefreshIsolationTests(unittest.TestCase):
     def test_queued_requests_share_an_explicit_auth_or_rate_rejection(self):
         for exc in (app.QuotaAuthError("rejected"), app.QuotaRateLimitError("limited")):
             with self.subTest(error=type(exc).__name__):
+                # Each denial starts with a fresh connection. The first case pauses automatic reads.
+                self.bar._forget_quota("kimi")
                 entered, release = threading.Event(), threading.Event()
 
                 def deny():

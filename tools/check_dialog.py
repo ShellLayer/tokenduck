@@ -13,6 +13,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import tokenduck as app
+import native_taskbar
 from quota_colors import colorchooser, quota_palette
 
 
@@ -151,7 +152,9 @@ def main():
 
         read_codex.side_effect = quota
         # Simulate login starting the app before Explorer exposes its taskbar.
-        with patch.object(app.ctypes.windll.user32, "FindWindowW", return_value=0):
+        api = native_taskbar.windows_api()
+        with patch.object(native_taskbar, "windows_api", return_value=api), \
+                patch.object(api[0], "FindWindowW", return_value=0):
             bar = app.TokenDuck(dict(app.DEFAULT_CONFIG), hidden=True)
         assert bar.canvas.hwnd is None and bar.root.winfo_exists()
         bar.root.deiconify()
@@ -197,6 +200,7 @@ def main():
         def open_settings():
             bar.show_display_settings()
             watch("settings", bar._settings_window)
+            bar.root.after(250, check_monitoring)
             bar.root.after(500, lambda: select("used"))
             bar.root.after(700, lambda: threading.Thread(target=lambda: bar._post_ui(bar.render), daemon=True).start())
             bar.root.after(800, bar._anchor_tick)
@@ -204,6 +208,27 @@ def main():
             bar.root.after(1100, lambda: select("remaining"))
             bar.root.after(1500, lambda: select("used"))
             bar.root.after(2300, save)
+
+        def check_monitoring():
+            providers = bar._settings_providers
+            providers["kimi"].invoke()
+            providers["codex"].invoke()
+            assert providers["zcode"].instate(["disabled"])
+            preview = bar._settings_preview
+            assert app.enabled_providers(preview.cfg) == ("zcode",)
+            assert app.enabled_providers(bar.cfg) == app.PROVIDERS
+            assert preview.canvas.itemcget(preview.row_items[0][0], "state") == "hidden"
+            providers["kimi"].invoke()
+            providers["zcode"].invoke()
+            bar._settings_fields["data_font_size"].set("14")
+            bar.root.update_idletasks()
+            assert preview.width + preview.tray.winfo_reqwidth() <= preview.strip.winfo_width()
+            providers["codex"].invoke()
+            providers["zcode"].invoke()
+            for option in bar._settings_options.values():
+                assert option.instate(["!selected"])
+                option.invoke()
+                assert option.instate(["selected"])
 
         def select(mode):
             assert bar._settings_window.state() == "normal"
@@ -245,6 +270,7 @@ def main():
             end_watch("settings")
             bar._settings_save_button.invoke()
             cfg = app.load_config()
+            assert cfg["smart_refresh"] and cfg["notify_recovery"]
             assert (cfg["network_mode"], cfg["proxy_address"]) == ("custom", "127.0.0.1:8123")
             assert app._network_route == ("custom", "127.0.0.1:8123")
             assert cfg["data_font_size"] == 14 and cfg["offset_x"] == 12
@@ -252,6 +278,7 @@ def main():
             assert not bar._settings_window.winfo_exists()
             bar.show_display_settings(hidden=True)
             assert bar._network_buttons["custom"].instate(["selected"])
+            assert all(b.instate(["selected"]) for b in bar._settings_options.values())
             bar._network_buttons["auto"].invoke()
             assert bar._settings_palette.choices["custom"].instate(["selected"])
             bar._settings_palette.choices["coast"].invoke()
@@ -260,7 +287,17 @@ def main():
             assert app.load_config()["network_mode"] == "custom"
             bar.show_display_settings(hidden=True)
             bar._network_buttons["auto"].invoke()
+            for option in bar._settings_options.values():
+                option.invoke()
+            bar._settings_providers["zcode"].invoke()
             bar._settings_save_button.invoke()
+            assert app.enabled_providers(app.load_config()) == ("codex", "kimi")
+            assert not bar.cfg["smart_refresh"] and not bar.cfg["notify_recovery"]
+            assert bar.canvas.itemcget(bar.row_items[2][0], "state") == "hidden"
+            bar.show_display_settings(hidden=True)
+            bar._settings_providers["zcode"].invoke()
+            bar._settings_save_button.invoke()
+            assert app.enabled_providers(app.load_config()) == app.PROVIDERS
             assert app._network_route == ("auto", "")
             assert app.load_config()["network_mode"] == "auto"
             bar.root.after(300, open_accounts)
@@ -328,6 +365,7 @@ def main():
                               "network_modes_save_cancel_and_restore": True,
                               "keyboard_connection_menu_stable": True, "glm_explicit_destination": True,
                               "palette_preview_save_cancel_and_native_bar": True,
+                              "provider_selection_and_refresh_options_persist": True,
                               "single_provider_busy_to_verified_in_open_dialog": True,
                               "key_failure_retry_and_reopen_during_verification": True,
                               "mode_buttons_and_save_work": True, "post_opening_show_hide_resize_events": len(flickers),

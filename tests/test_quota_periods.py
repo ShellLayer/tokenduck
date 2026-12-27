@@ -75,6 +75,10 @@ class QuotaPeriodTests(unittest.TestCase):
                 with self.subTest(seconds=seconds, provider=provider):
                     window = {"tag": tag, "reset_at": 1000 + seconds}
                     meter, menu, _ = app.quota_timing(provider, window, now=1000)
+                    if provider == "zcode" and seconds > 18060:
+                        self.assertEqual(meter, "滚动")
+                        self.assertIn("暂无精确恢复时间", menu)
+                        continue
                     self.assertEqual(meter, short)
                     self.assertTrue(menu.startswith(f"{detail}后{verb} · "), menu)
 

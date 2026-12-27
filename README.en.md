@@ -24,9 +24,18 @@ No installer is needed. Running the executable again opens the existing instance
 
 Right-click the taskbar widget to see subscription details, with Kimi monthly totals first, followed by plans, expiry and connection issues. The widget has no hover popup or left-click action. The same menu provides manual refresh, account, display and startup settings.
 
+In **显示与刷新设置…** (Display & refresh), choose one to three providers. All three rows are enabled by default. Disabling a provider hides its row and menu details and stops quota checks. Saved logins are retained. The gap to the system tray can be as small as zero pixels.
+
+Two optional settings are off by default.
+
+- **智能刷新** (Smart refresh) uses each provider's lowest remaining subscription allowance. Above 50%, it waits at least five minutes, keeping longer intervals. With more than 0% and at most 20% remaining, it checks every minute. Otherwise it uses your configured interval.
+- **额度耗尽后恢复时提醒** (Recovery alerts) requests a silent Windows notification only when two consecutive fresh readings from the same source and quota windows confirm a change from exhausted to available. Windows may suppress it. A temporary notification area icon may appear for up to about 12 seconds.
+
+TokenDuck rechecks after wake or a known reset, respecting paused logins and server retry deadlines. Repeated manual refresh clicks within five seconds trigger only one check.
+
 The default is **remaining** allowance. Choose **剩余额度** (remaining) or **已用额度** (used) in **显示与刷新设置…**. Percentages, bar fill and convertible counts change together. Unused Kimi windows show `100%` remaining or `0%` used. Failed refreshes mute the last reading and add `*`.
 
-The account window distinguishes temporary failures, rate limiting and connections that need authentication. After the next successful read, it shows the time and category of the last failed read alongside the current connection status. Use **连接方式** (connection methods) to manage sign-in and keys. Each provider refreshes independently.
+The account window distinguishes temporary failures, rate limiting and connections that need authentication. After a login rejection, automatic checks pause for that provider. TokenDuck retries when it detects a change to local login files. You can also choose **验证连接** to verify manually. Use **连接方式** (connection methods) to manage sign-in and keys.
 
 The classic palette uses Codex green, Kimi blue and GLM purple, as shown above. Preview Classic, Coast, Garden or Slate in display settings, or click a provider swatch to choose your own color. Save to apply. Low remaining capacity turns orange at 25% and red at 10% in every scheme.
 
@@ -34,9 +43,11 @@ The standard two columns show 5-hour and weekly quotas. Single windows and other
 
 Whole percentages appear as `80%`, fractional percentages as `85.50%`. GLM uses counts to calculate percentages when available. If the reported integer counts add up to exactly one credit below the total, TokenDuck keeps the reported balance and displays total minus remaining as used, marked **折算** (derived). The cache retains the original counts.
 
-Kimi monthly percentages, counts and reset times follow the selected remaining/used mode. Code consumption remains an attribution within the monthly total. Failed refreshes keep the last reading and show the failure reason and last successful update in the menu. Codex expiry comes from the matching account, user and plan in the official local login snapshot, and is labeled accordingly. When the snapshot is missing or out of date, the menu offers a link to ChatGPT billing settings.
+Kimi monthly percentages and counts follow the selected remaining/used mode. Code usage is part of the monthly total. Counters from a different reset cycle are excluded. The Kimi label turns red when the current monthly allowance runs out, even if a shorter window still has capacity. Add-on credits are separate.
 
-GLM's 5-hour quota recovers dynamically. If the API omits the next recovery time, the taskbar shows **已满** (full), **未用** (unused in used mode), or **滚动** (rolling recovery). Stale readings without a precise time show **待刷新**. A recovery countdown is shown only when an exact timestamp is supplied.
+Codex expiry comes from the matching account, user and plan in the official local login snapshot. When the date is missing or out of date, the menu offers a link to ChatGPT billing settings. Extra limits such as Spark and code review appear in the menu when reported and do not affect the main allowance.
+
+GLM's 5-hour quota recovers dynamically. TokenDuck ignores unrelated limits. When the next recovery time is missing or implausibly far ahead, the taskbar shows **已满** (full), **未用** (unused in used mode), or **滚动** (rolling recovery). Stale readings without a reliable time show **待刷新**.
 
 ## Account connections
 

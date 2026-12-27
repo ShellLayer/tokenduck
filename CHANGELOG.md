@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.8.0 — 2026-12-28
+
+- Choose one to three providers for the taskbar and menu. All three are enabled by default. Disabling a provider stops quota checks and keeps its login. The widget now handles taskbar rebuilds more reliably and prevents negative tray spacing.
+- Add optional smart refresh based on each provider's lowest remaining allowance. Recheck after wake or a known reset and ignore repeated manual refreshes for five seconds.
+- Add optional silent Windows notifications when consecutive fresh readings from the same source and quota windows confirm recovery from exhaustion. Both new options default to off.
+- Pause automatic checks after a rejected login. Retry when local login files change or the user verifies the connection. Provider retry deadlines still apply.
+- Show additional Codex limits such as Spark and code review in the context menu, separate from the main allowance.
+- Flag exhausted Kimi monthly subscriptions even when shorter windows have room. Keep counters from different reset cycles separate.
+- Filter unrelated GLM limits and ignore implausible 5-hour recovery times in countdowns and scheduled checks.
+
 ## 0.7.2 — 2026-12-28
 
 - Show nonstandard quota periods using their reported durations, align countdowns between the taskbar and menu, and distinguish tiny readings from exactly zero or full capacity.

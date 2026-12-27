@@ -38,6 +38,7 @@ def windows_api():
     k = ctypes.WinDLL("kernel32", use_last_error=True)
     signatures = {
         "FindWindowW": ([W.LPCWSTR, W.LPCWSTR], W.HWND),
+        "FindWindowExW": ([W.HWND, W.HWND, W.LPCWSTR, W.LPCWSTR], W.HWND),
         "GetAncestor": ([W.HWND, W.UINT], W.HWND),
         "GetWindowThreadProcessId": ([W.HWND, ctypes.POINTER(W.DWORD)], W.DWORD),
         "GetWindowRect": ([W.HWND, ctypes.POINTER(W.RECT)], W.BOOL),
@@ -67,6 +68,8 @@ def windows_api():
         "DrawTextW": ([W.HDC, W.LPCWSTR, ctypes.c_int, ctypes.POINTER(W.RECT), W.UINT], ctypes.c_int),
         "GetDC": ([W.HWND], W.HDC), "ReleaseDC": ([W.HWND, W.HDC], ctypes.c_int),
     }
+    if hasattr(u, "GetDpiForWindow"):
+        signatures["GetDpiForWindow"] = ([W.HWND], W.UINT)
     for name, (arguments, result) in signatures.items():
         fn = getattr(u, name)
         fn.argtypes, fn.restype = arguments, result
@@ -80,6 +83,7 @@ def windows_api():
         ("RoundRect", [W.HDC]+[ctypes.c_int]*6, W.BOOL),
         ("SetBkMode", [W.HDC, ctypes.c_int], ctypes.c_int),
         ("SetTextColor", [W.HDC, W.DWORD], W.DWORD),
+        ("GetPixel", [W.HDC, ctypes.c_int, ctypes.c_int], ctypes.c_long),
         ("CreateFontW", [ctypes.c_int]*5+[W.DWORD]*8+[W.LPCWSTR], W.HFONT),
         ("BitBlt", [W.HDC, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
                     W.HDC, ctypes.c_int, ctypes.c_int, W.DWORD], W.BOOL),
@@ -89,6 +93,35 @@ def windows_api():
         fn.argtypes, fn.restype = arguments, result
     k.GetModuleHandleW.argtypes, k.GetModuleHandleW.restype = [W.LPCWSTR], W.HMODULE
     return u, g, k
+
+
+def taskbar_bounds(user32):
+    """Return usable screen coordinates for the primary Explorer taskbar."""
+    shell = user32.FindWindowW("Shell_TrayWnd", None)
+    rect = W.RECT()
+    if not shell or not user32.GetWindowRect(shell, ctypes.byref(rect)):
+        return None
+    # A horizontal meter and its input child must never cover a vertical taskbar.
+    if not 0 < rect.bottom - rect.top < rect.right - rect.left:
+        return None
+    return shell, rect
+
+
+def tray_left(user32, shell, bounds):
+    """Explorer can temporarily expose empty or duplicate notification windows."""
+    child = None
+    seen = set()
+    while True:
+        child = user32.FindWindowExW(shell, child, "TrayNotifyWnd", None)
+        if not child or child in seen:
+            return None
+        seen.add(child)
+        rect = W.RECT()
+        if not user32.GetWindowRect(child, ctypes.byref(rect)):
+            continue
+        if (bounds.left < rect.left < min(rect.right, bounds.right) and
+                max(rect.top, bounds.top) < min(rect.bottom, bounds.bottom)):
+            return rect.left
 
 
 @contextmanager
@@ -122,6 +155,7 @@ class TaskbarCanvas:
         self._items, self._bindings, self._fonts = {}, {}, {}
         self._snapshot, self._events = (), deque()
         self._geometry = None
+        self._placement_pending = False
         self._width = self._height = 1
         self._next_host_check = 0
         self._class_name = "TokenDuckMeter_%d_%x" % (os.getpid(), id(self))
@@ -188,11 +222,11 @@ class TaskbarCanvas:
                     self.u.InvalidateRect(hwnd, None, False)
 
     def set_geometry(self, width, height, x, y):
-        changed = self._geometry != (width, height, x, y)
-        self._geometry = (width, height, x, y)
-        created = self.ensure_window(force=True)
-        if changed and self.hwnd and not created:
-            self._place()
+        geometry = (width, height, x, y)
+        if geometry != self._geometry:
+            self._geometry = geometry
+            self._placement_pending = True
+        self.ensure_window(force=True)
 
     def _owned_window(self, hwnd=None):
         hwnd = self.hwnd if hwnd is None else hwnd
@@ -201,6 +235,21 @@ class TaskbarCanvas:
         pid = W.DWORD()
         self.u.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
         return pid.value == os.getpid()
+
+    def _destroy_children(self):
+        for hwnd in (self.hwnd, self._input_hwnd):
+            if hwnd and self._owned_window(hwnd):
+                self.u.DestroyWindow(hwnd)
+        self.hwnd = self._input_hwnd = None
+
+    def _creation_failed(self, shell):
+        error = ctypes.get_last_error()
+        self._destroy_children()
+        if self.u.FindWindowW("Shell_TrayWnd", None) != shell:
+            # Explorer closed its host between lookup and window creation.
+            self.parent = shell
+            return False
+        raise ctypes.WinError(error)
 
     def ensure_window(self, force=False):
         if self._closed or self._geometry is None:
@@ -213,12 +262,17 @@ class TaskbarCanvas:
                        (self._input_hwnd and self._owned_window(self._input_hwnd) and
                         self.u.GetAncestor(self._input_hwnd, 1) == shell))
         if self._owned_window() and shell and self.u.GetAncestor(self.hwnd, 1) == shell and input_ready:
+            if self._placement_pending:
+                self._placement_pending = not self._place()
             return False
-        for hwnd in (self.hwnd, self._input_hwnd):
-            if hwnd and self._owned_window(hwnd):
-                self.u.DestroyWindow(hwnd)
-        self.hwnd = self._input_hwnd = None
+        self._destroy_children()
         if not shell:
+            return False
+        if not force and self.parent and shell != self.parent and "<<HostReady>>" in self._bindings:
+            # The replacement shell can be on a different display. Ask the UI thread
+            # for fresh geometry before showing either child at old screen coordinates.
+            self._geometry = None
+            self._events.append(("<<HostReady>>", 0, 0))
             return False
         with parent_dpi(self.u, shell):
             # Layered children compose above the taskbar's DirectComposition surface.
@@ -226,19 +280,21 @@ class TaskbarCanvas:
                 self._input_hwnd = self.u.CreateWindowExW(0x08080004, self._class_name, "TokenDuck input",
                     0x44000000, 0, 0, 1, 1, shell, None, self._instance, None)
                 if not self._input_hwnd:
-                    raise ctypes.WinError(ctypes.get_last_error())
+                    return self._creation_failed(shell)
             self.hwnd = self.u.CreateWindowExW(0x08080004, self._class_name, "TokenDuck quotas",
                                                0x44000000, 0, 0, 1, 1, shell, None, self._instance, None)
         if not self.hwnd:
-            error = ctypes.get_last_error()
-            if self._input_hwnd:
-                self.u.DestroyWindow(self._input_hwnd)
-            raise ctypes.WinError(error)
+            return self._creation_failed(shell)
         self.parent = shell
         if not self.hidden:
             self.u.SetPropW(self.hwnd, MAIN_PROPERTY, 1)
         self._set_opacity()
-        self._place()
+        self._placement_pending = not self._place()
+        if self._placement_pending:
+            # Explorer can expose the shell before it has a usable client area.
+            # Leave both layers hidden and let the existing host probe retry.
+            self._destroy_children()
+            return False
         if self._input_hwnd:
             self.u.ShowWindow(self._input_hwnd, 4)
         self.u.ShowWindow(self.hwnd, 4)
@@ -259,14 +315,18 @@ class TaskbarCanvas:
         width, height, x, y = self._geometry
         with parent_dpi(self.u, self.parent):
             point, bounds = W.POINT(x, y), W.RECT()
-            self.u.ScreenToClient(self.parent, ctypes.byref(point))
-            self.u.GetClientRect(self.parent, ctypes.byref(bounds))
+            if not self.u.ScreenToClient(self.parent, ctypes.byref(point)):
+                return False
+            if (not self.u.GetClientRect(self.parent, ctypes.byref(bounds))
+                    or not 0 < bounds.bottom < bounds.right):
+                return False
             self._width, self._height = min(width, bounds.right), min(height, bounds.bottom)
             point.x = max(0, min(point.x, bounds.right-self._width))
             point.y = max(0, min(point.y, bounds.bottom-self._height))
             for hwnd in (self._input_hwnd, self.hwnd):
-                if hwnd:
-                    self.u.SetWindowPos(hwnd, 0, point.x, point.y, self._width, self._height, 0x0210)
+                if hwnd and not self.u.SetWindowPos(hwnd, 0, point.x, point.y, self._width, self._height, 0x0210):
+                    return False
+            return True
 
     def screen_rect(self):
         if self._owned_window():
@@ -409,9 +469,7 @@ class TaskbarCanvas:
         self._closed = True
         if self._owned_window():
             self.u.RemovePropW(self.hwnd, MAIN_PROPERTY)
-        for hwnd in (self.hwnd, self._input_hwnd):
-            if hwnd and self._owned_window(hwnd):
-                self.u.DestroyWindow(hwnd)
+        self._destroy_children()
         self.u.UnregisterClassW(self._class_name, self._instance)
         for font in self._fonts.values():
             if font:
