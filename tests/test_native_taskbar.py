@@ -92,6 +92,20 @@ class NativeCanvasTests(unittest.TestCase):
         self.assertTrue(self.canvas.ensure_window(force=True))
         self.assertEqual(self.u.CreateWindowExW.call_count, 2)
 
+    def test_missing_taskbar_waits_between_probes_and_reconnects(self):
+        with patch.object(native.time, "monotonic", return_value=100) as clock:
+            self.u.FindWindowW.return_value = 0
+            self.canvas.set_geometry(220, 48, 1200, 1032)
+            for _ in range(15):
+                self.canvas.poll_events()
+            self.u.FindWindowW.assert_called_once()
+            self.assertIsNone(self.canvas.hwnd)
+            self.u.FindWindowW.return_value = 800
+            clock.return_value = 100.51
+            self.canvas.poll_events()
+            self.assertEqual(self.canvas.parent, 800)
+            self.assertTrue(self.canvas.hwnd)
+
     def test_reused_foreign_handle_is_never_destroyed(self):
         self.canvas.hwnd = 99
         self.canvas._geometry = (220, 48, 1200, 1032)

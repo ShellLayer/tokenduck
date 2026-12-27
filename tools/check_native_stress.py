@@ -17,6 +17,8 @@ def main():
     fault = open("build/native-stress-fault.log", "a", encoding="utf-8")
     faulthandler.enable(file=fault, all_threads=True)
     bar = TokenDuck(dict(DEFAULT_CONFIG), hidden=True)
+    errors = []
+    bar.root.report_callback_exception = lambda kind, value, trace: errors.append((kind.__name__, str(value)))
     done = threading.Event()
     count, recreated = [0], [0]
     target = 1200
@@ -29,6 +31,11 @@ def main():
         if index % 80 == 0:
             bar.show_display_settings(hidden=True)
             bar._settings_mode_buttons["used" if index % 160 else "remaining"].invoke()
+            # A pending resize can run after the caption has been destroyed.
+            preview = bar._settings_preview
+            preview.caption.destroy()
+            preview.strip.event_generate("<Configure>", width=400, height=60)
+            preview._position()
             bar._settings_window.destroy()
         bar.render()
         if index % 40 == 0:
@@ -62,9 +69,10 @@ def main():
         bar.root.mainloop()
         thread.join(timeout=2)
         assert count[0] == target, count
+        assert not errors, errors[:3]
         assert bar.root.winfo_exists() and bar.canvas.hwnd
         print(json.dumps({"queued_updates": count[0], "native_child_recreations": recreated[0],
-                          "dialog_cycles": target//80, "worker_gc": True,
+                          "dialog_cycles": target//80, "worker_gc": True, "callback_errors": len(errors),
                           "quota_requests": 0, "screen_capture_used": False}))
     finally:
         bar.quit()

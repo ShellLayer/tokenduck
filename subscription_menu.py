@@ -3,6 +3,7 @@
 import ctypes
 from ctypes import wintypes
 from datetime import datetime
+from functools import lru_cache
 import math
 import tkinter as tk
 import unicodedata
@@ -19,11 +20,22 @@ def number(value):
 
 
 def format_percent(value):
-    """Percentages supplied by the display model are already rounded to hundredths."""
+    """Do not label a nonzero remainder or consumption as exactly zero."""
     n = number(value)
     if n is None:
         return "?"
+    if 0 < n < .01:
+        return "<0.01%"
+    if 99.99 < n < 100:
+        return ">99.99%"
     return f"{int(n)}%" if n.is_integer() else f"{n:.2f}%"
+
+
+def countdown_parts(seconds):
+    """Round positive partial minutes up identically in the taskbar and menu."""
+    days, remainder = divmod(max(0, math.ceil(seconds / 60)), 1440)
+    hours, minutes = divmod(remainder, 60)
+    return days, hours, minutes
 
 
 def reset_caption(reset_at, now):
@@ -37,10 +49,10 @@ def reset_caption(reset_at, now):
     seconds = stamp - now
     if seconds <= 0:
         return "重置时间已到 · 等待刷新"
-    minutes = max(1, math.ceil(seconds / 60))
-    days, minutes = divmod(minutes, 1440)
-    hours, minutes = divmod(minutes, 60)
-    if days:
+    days, hours, minutes = countdown_parts(seconds)
+    if seconds < 60:
+        duration = "不足1分钟"
+    elif days:
         duration = "%d天%s" % (days, "%d小时" % hours if hours else "")
     elif hours:
         duration = "%d小时%s" % (hours, "%d分" % minutes if minutes else "")
@@ -70,25 +82,32 @@ def make_passive_window(window):
         return None, None
 
 
+class _GuiThreadInfo(ctypes.Structure):
+    _fields_ = [("size", wintypes.DWORD), ("flags", wintypes.DWORD),
+                ("active", wintypes.HWND), ("focus", wintypes.HWND),
+                ("capture", wintypes.HWND), ("menu_owner", wintypes.HWND),
+                ("move_size", wintypes.HWND), ("caret", wintypes.HWND),
+                ("caret_rect", wintypes.RECT)]
+
+
+@lru_cache(maxsize=1)
+def _menu_functions():
+    get_thread = ctypes.WinDLL("kernel32", use_last_error=True).GetCurrentThreadId
+    get_info = ctypes.WinDLL("user32", use_last_error=True).GetGUIThreadInfo
+    get_thread.argtypes, get_thread.restype = [], wintypes.DWORD
+    get_info.argtypes = [wintypes.DWORD, ctypes.POINTER(_GuiThreadInfo)]
+    get_info.restype = wintypes.BOOL
+    return get_thread, get_info
+
+
 def native_menu_active():
-    """Read this UI thread's native menu state with pointer-sized HWND fields."""
-    class GuiThreadInfo(ctypes.Structure):
-        _fields_ = [("size", wintypes.DWORD), ("flags", wintypes.DWORD),
-                    ("active", wintypes.HWND), ("focus", wintypes.HWND),
-                    ("capture", wintypes.HWND), ("menu_owner", wintypes.HWND),
-                    ("move_size", wintypes.HWND), ("caret", wintypes.HWND),
-                    ("caret_rect", wintypes.RECT)]
+    """Cache only the API bindings. Always query the current thread and its live flags."""
     try:
-        user32 = ctypes.WinDLL("user32", use_last_error=True)
-        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-        kernel32.GetCurrentThreadId.argtypes = []
-        kernel32.GetCurrentThreadId.restype = wintypes.DWORD
-        user32.GetGUIThreadInfo.argtypes = [wintypes.DWORD, ctypes.POINTER(GuiThreadInfo)]
-        user32.GetGUIThreadInfo.restype = wintypes.BOOL
-        info = GuiThreadInfo()
+        get_thread, get_info = _menu_functions()
+        info = _GuiThreadInfo()
         info.size = ctypes.sizeof(info)
         # GUI_INMENUMODE | GUI_SYSTEMMENUMODE | GUI_POPUPMENUMODE.
-        return bool(user32.GetGUIThreadInfo(kernel32.GetCurrentThreadId(), ctypes.byref(info)) and info.flags & 0x1c)
+        return bool(get_info(get_thread(), ctypes.byref(info)) and info.flags & 0x1c)
     except (AttributeError, OSError):
         return False
 
@@ -123,7 +142,11 @@ def subscription_menu_rows(sections):
         kind = "已用" if section.get("display_mode") == "used" else "剩余"
         suffix = plan or ("已连接" if windows else "等待获取")
         if provider == "codex" and len(windows) == 1:
-            period = {"w": "周额度", "5h": "5 小时额度"}.get(windows[0]["tag"])
+            tag = windows[0]["tag"]
+            period = {"w": "周额度", "5h": "5 小时额度"}.get(tag)
+            if not period and tag and tag[-1] in "dhms" and tag[:-1].isdigit():
+                unit = {"d": "天", "h": "小时", "m": "分钟", "s": "秒"}[tag[-1]]
+                period = f"{tag[:-1]} {unit}额度"
             if period:
                 suffix = " · ".join(filter(None, (plan, period)))
         if provider == "zcode" and windows and not months:
@@ -150,7 +173,7 @@ def subscription_menu_rows(sections):
             for window in windows:
                 if window.get("tag") == "月":
                     continue
-                label = window["label"].removesuffix("额度")
+                label = window["label"].removesuffix("额度") or "额度"
                 percent = format_percent(window.get("display_percent", window["remaining"]))
                 detail = window.get("detail", "").removeprefix(kind + " ")
                 if months:

@@ -72,11 +72,18 @@ class CodexSubscriptionTests(unittest.TestCase):
         bar.kimi_data = bar.zcode_data = None
         bar.error = bar.kimi_error = bar.zcode_error = None
         bar.last_success = {}
-        for until, expected in ((2000, "订阅到期（登录记录）："), (900, "待更新"), (None, "暂未提供")):
+        for until, expected in ((2000, "订阅到期（登录记录）："), (900, app.CODEX_BILLING_ACTION),
+                                (None, app.CODEX_BILLING_ACTION)):
             with self.subTest(until=until):
                 bar.data["subscription_until"] = until
                 notes = bar.subscription_sections(now=1000)[0]["notes"]
                 self.assertTrue(any(expected in line for line in notes))
+                self.assertNotIn("待更新", str(notes))
+
+    def test_stale_identity_date_does_not_mask_fresh_matching_access_snapshot(self):
+        tokens = auth_tokens(chatgpt_subscription_active_until=900)
+        tokens["access_token"] = auth_tokens()["id_token"]
+        self.assertEqual(app._codex_subscription_until(tokens, "plus"), app._timestamp("2099-11-13T10:00:00Z"))
 
 
 if __name__ == "__main__":

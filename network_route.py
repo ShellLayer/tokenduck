@@ -150,6 +150,7 @@ def network_signature(route):
             addresses.append(None)
     try:
         proxy = windows_proxy() if route[0] == "auto" else None
-    except TemporaryQuotaError:
+    except (TemporaryQuotaError, OSError, ctypes.ArgumentError):
+        # An unavailable WinHTTP probe must not terminate the background poller.
         proxy = None
     return route, tuple(addresses), proxy

@@ -30,11 +30,11 @@ The account window distinguishes temporary failures, rate limiting and connectio
 
 The classic palette uses Codex green, Kimi blue and GLM purple, as shown above. Preview Classic, Coast, Garden or Slate in display settings, or click a provider swatch to choose your own color. Save to apply. Low remaining capacity turns orange at 25% and red at 10% in every scheme.
 
-The standard two columns show 5-hour and weekly quotas. Single windows and other combinations carry explicit period labels. A red percentage remains visible when a bar runs empty. Display settings preview the shared layout with sample readings at the current taskbar height.
+The standard two columns show 5-hour and weekly quotas. Single windows and other combinations show the reported period when available. A red percentage remains visible when a bar runs empty. Tiny readings that would round to zero show as `<0.01%`, with `>99.99%` in the opposite mode. Display settings preview the shared layout with sample readings at the current taskbar height.
 
 Whole percentages appear as `80%`, fractional percentages as `85.50%`. GLM uses counts to calculate percentages when available. If the reported integer counts add up to exactly one credit below the total, TokenDuck keeps the reported balance and displays total minus remaining as used, marked **折算** (derived). The cache retains the original counts.
 
-Kimi monthly percentages, counts and reset times follow the selected remaining/used mode. Code consumption remains an attribution within the monthly total. Failed refreshes keep the last reading and show the failure reason and last successful update in the menu. Codex expiry comes from the matching account, user and plan in the official local login snapshot, and is labeled accordingly. Missing or past snapshot dates show unknown or waiting-for-update states.
+Kimi monthly percentages, counts and reset times follow the selected remaining/used mode. Code consumption remains an attribution within the monthly total. Failed refreshes keep the last reading and show the failure reason and last successful update in the menu. Codex expiry comes from the matching account, user and plan in the official local login snapshot, and is labeled accordingly. When the snapshot is missing or out of date, the menu offers a link to ChatGPT billing settings.
 
 GLM's 5-hour quota recovers dynamically. If the API omits the next recovery time, the taskbar shows **已满** (full), **未用** (unused in used mode), or **滚动** (rolling recovery). Stale readings without a precise time show **待刷新**. A recovery countdown is shown only when an exact timestamp is supplied.
 
@@ -44,7 +44,7 @@ Open **显示与刷新设置…** to choose a network mode. The default **自动
 
 | Service | Connection |
 | --- | --- |
-| Codex / ChatGPT | Verify the local session. First-time users can confirm official sign-in. For an existing login, use the official client to switch accounts or sign in again. |
+| Codex / ChatGPT | Verify the local session, view billing in the browser, or confirm official sign-in. Signing in again can interrupt active Codex sessions. |
 | Kimi | Prefer the desktop login and attempt to create an independent session; optional browser connection or an existing Kimi Code key |
 | GLM Coding Plan / ZCode | Read local ZCode plan credentials or use an existing BigModel / Z.ai plan key |
 

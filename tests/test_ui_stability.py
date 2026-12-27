@@ -91,6 +91,28 @@ class WindowInteractionTests(unittest.TestCase):
                 bar.anchor()
         bar.root.geometry.assert_called_once()
 
+    def test_idle_ticks_skip_layout_until_time_or_data_changes(self):
+        bar = bare_bar()
+        bar.data["rate_limit"]["primary_window"]["reset_at"] = 1120
+        bar.canvas.commit = Mock()
+        with patch.object(app.ctypes, "windll", type("DLL", (), {"user32": User32()})()), \
+                patch.object(app.time, "time", return_value=1000) as clock:
+            bar.render()
+            for _ in range(10):
+                bar.anchor()
+            bar.canvas.commit.assert_called_once()
+            self.assertEqual(bar.canvas.items["cd0-0"]["text"], "2m")
+            clock.return_value = 1061
+            bar.anchor()
+            self.assertEqual(bar.canvas.items["cd0-0"]["text"], "<1m")
+            clock.return_value = 1121
+            bar.anchor()
+            self.assertEqual(bar.canvas.items["cd0-0"]["text"], "待刷新")
+            bar.error = "offline"
+            bar.render()
+            self.assertEqual(bar.canvas.items["label0"]["text"], "codex*")
+            self.assertEqual(bar.canvas.commit.call_count, 4)
+
     def test_geometry_changes_wait_until_menu_or_dialog_closes(self):
         bar = bare_bar()
         bar.root.geometry = Mock()

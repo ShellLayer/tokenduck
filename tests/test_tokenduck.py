@@ -495,7 +495,8 @@ class CacheAndTimeTests(unittest.TestCase):
         monitor = {"code": 0, "data": {"limits": [{"unit": 3, "number": 5, "percentage": 20}]}}
         subs = {"data": [{"status": "VALID", "productName": "test",
                           "valid": "2026-10-13 10:00:00-2026-11-13 10:00:00"}]}
-        with patch.object(app, "_zcode_api_key", return_value=("synthetic", "https://example.invalid")), \
+        with patch.object(app, "_zcode_plan_cache", app._ZCodePlanCache()), \
+             patch.object(app, "_zcode_api_key", return_value=("synthetic", "https://example.invalid")), \
              patch.object(app, "_urlopen", side_effect=[
                  io.StringIO(json.dumps(monitor)), io.StringIO(json.dumps(subs))]):
             until = app._fetch_zcode_monitor()[3]

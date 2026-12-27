@@ -41,16 +41,16 @@ from datetime import datetime, timedelta, timezone
 from decimal import Decimal, ROUND_HALF_UP
 
 from secure_store import CredentialStore, CredentialStoreError, protect_bytes, unprotect_bytes
-from subscription_menu import (format_percent, make_passive_window, native_menu_active,
+from subscription_menu import (countdown_parts, format_percent, make_passive_window, native_menu_active,
                                reset_caption, subscription_menu_rows)
 from native_taskbar import TaskbarCanvas, request_open_settings
 from network_route import QuotaProxyHandler, network_signature, proxy_address
 from quota_errors import (ISSUE_LABELS, QuotaAuthError, QuotaRateLimitError, TemporaryQuotaError,
-                          issue_kind, quota_http_error)
+                          issue_kind, quota_http_error, retry_after_seconds)
 from quota_colors import (PalettePicker, SCHEMES, blend as _blend, contrast_text_color as _contrast_text_color,
                           quota_palette as _quota_palette, valid_custom)
 
-APP_VERSION = "0.7.0"
+APP_VERSION = "0.7.2"
 RESOURCE_DIR = os.path.dirname(os.path.abspath(__file__))
 APP_DIR = os.path.dirname(sys.executable) if getattr(sys, "frozen", False) else RESOURCE_DIR
 # 敏感数据（登录令牌）统一放 %APPDATA%，避免桌面目录被 OneDrive 等网盘同步上云
@@ -73,6 +73,8 @@ ACCOUNT_STORE = CredentialStore(os.path.join(DATA_DIR, "accounts.dat"))
 AUTH_PATH = os.path.join(
     os.environ.get("CODEX_HOME", os.path.expanduser("~/.codex")), "auth.json")
 USAGE_URL = "https://chatgpt.com/backend-api/wham/usage"
+CODEX_BILLING_URL = "https://chatgpt.com/#settings/Billing"
+CODEX_BILLING_ACTION = "订阅到期：查看 ChatGPT 账单…"
 
 DEFAULT_CONFIG = {
     "network_mode": "auto",
@@ -406,6 +408,17 @@ def _codex_login_identity(tokens):
     return tokens["account_id"], user or claims.get("sub")
 
 
+class _CodexAccountChanged(TemporaryQuotaError):
+    """The quota reply belongs to the previous login."""
+
+
+def _same_codex_login(tokens):
+    latest = _read_codex_login()
+    if _codex_login_identity(latest) != _codex_login_identity(tokens):
+        raise _CodexAccountChanged("Codex 官方登录已切换，请刷新当前账号的额度")
+    return latest
+
+
 def fetch_usage(timeout=15):
     """Read official login snapshots without modifying or refreshing the official session."""
     deadline = time.monotonic() + timeout
@@ -423,10 +436,8 @@ def fetch_usage(timeout=15):
             data = _read_quota_json(req, remaining, retry=attempt == 0)
         except urllib.error.HTTPError as exc:
             if exc.code != 401 or attempt:
-                raise quota_http_error("Codex", exc.code, rejected) from None
-            latest = _read_codex_login()
-            if _codex_login_identity(latest) != _codex_login_identity(tokens):
-                raise TemporaryQuotaError("Codex 官方登录已切换，请刷新当前账号的额度") from None
+                raise quota_http_error("Codex", exc.code, rejected, exc.headers) from None
+            latest = _same_codex_login(tokens)
             if latest["access_token"] == tokens["access_token"]:
                 raise QuotaAuthError(rejected) from None
             tokens = latest
@@ -437,7 +448,8 @@ def fetch_usage(timeout=15):
             raise RuntimeError("Codex 额度响应无法解析，请稍后刷新") from None
         if not isinstance(data, dict):
             raise RuntimeError("Codex 额度响应格式异常，请稍后刷新")
-        data["subscription_until"] = _codex_subscription_until(tokens, data.get("plan_type"))
+        latest = _same_codex_login(tokens)
+        data["subscription_until"] = _codex_subscription_until(latest, data.get("plan_type"))
         return data
 
 
@@ -522,6 +534,7 @@ def _codex_subscription_until(tokens, plan_type):
     access = _jwt_claims(tokens.get("access_token", "")).get(namespace)
     if not isinstance(account, str) or not isinstance(access, dict) or access.get("chatgpt_account_id") != account:
         return None
+    previous = None
     for name in ("id_token", "access_token"):
         claims = _jwt_claims(tokens.get(name, "")).get(namespace)
         if not isinstance(claims, dict) or claims.get("chatgpt_account_id") != account:
@@ -531,9 +544,11 @@ def _codex_subscription_until(tokens, plan_type):
         if not plan_type or claims.get("chatgpt_plan_type") != plan_type:
             continue
         until = _timestamp(claims.get("chatgpt_subscription_active_until"))
-        if until is not None and until > 0:
-            return until
-    return None
+        if until is not None and 0 < until < 253402214400:
+            if until > time.time():
+                return until
+            previous = previous or until
+    return previous
 
 
 def _jwt_user(tok):
@@ -675,7 +690,7 @@ def _kimi_web_refresh(cred, timeout=15):
             raise KimiAuthError("Kimi 续期凭证已被拒绝，请在账户页重新连接。") from e
         if e.code in (400, 403):
             raise RuntimeError("Kimi 续期请求被拒绝（HTTP %s），已保留会话。如持续失败，请在账户页点“连接 / 切换”。" % e.code) from e
-        raise quota_http_error("Kimi 续期", e.code, "请在账户页重新连接 Kimi。") from e
+        raise quota_http_error("Kimi 续期", e.code, "请在账户页重新连接 Kimi。", e.headers) from e
     except (OSError, http.client.IncompleteRead) as e:
         raise TemporaryQuotaError("Kimi 续期服务暂时无法连接，已保留会话。") from e
     except ValueError as e:
@@ -786,7 +801,7 @@ def _fetch_kimi_by_api_key(key, timeout=15):
     try:
         data = _read_quota_json(req, timeout)
     except urllib.error.HTTPError as e:
-        raise quota_http_error("Kimi Code", e.code, "Kimi Code key 被拒绝，请在账户页检查套餐 key。") from e
+        raise quota_http_error("Kimi Code", e.code, "Kimi Code key 被拒绝，请在账户页检查套餐 key。", e.headers) from e
     except (OSError, http.client.IncompleteRead) as e:
         raise TemporaryQuotaError("Kimi Code 额度暂时无法连接，请稍后重试。") from e
     except ValueError as e:
@@ -853,12 +868,9 @@ def _parse_kimi_api_quota(data):
         if dur is None or dur <= 0 or factor is None:
             continue
         secs = dur * factor
-        if secs == 604800:
-            tag = "w"
-        elif secs % 3600 == 0:
-            tag = "%gh" % (secs / 3600)
-        else:
-            tag = "%gm" % (secs / 60)
+        tag = _duration_tag(secs)
+        if not tag:
+            continue
         win = counter_window(lim.get("detail") or window, tag, secs)
         if win:
             wins[tag] = win
@@ -963,9 +975,10 @@ class _KimiBillingCache:
         try:
             response = _connect_post(KIMI_SUBSCRIPTION_URL, {}, cred["access_token"], min(3, timeout))
             self.billing = _kimi_billing_reset(response, time.time())
-        except (OSError, http.client.HTTPException, RuntimeError, ValueError, OverflowError, RecursionError):
+        except (OSError, http.client.HTTPException, RuntimeError, ValueError, OverflowError, RecursionError) as exc:
             # An optional lookup cannot invalidate a successful quota read or trigger login recovery.
-            self.check_after = time.monotonic() + 300
+            delay = retry_after_seconds(exc.headers) if isinstance(exc, urllib.error.HTTPError) else 0
+            self.check_after = time.monotonic() + max(300, delay)
         else:
             self.check_after = time.monotonic() + 3600
         return self.billing if self.billing is not None and self.billing > time.time() else expiry
@@ -981,7 +994,7 @@ def _read_kimi_web_quota(cred, timeout):
     except urllib.error.HTTPError as exc:
         if exc.code == 401:
             raise KimiAuthError("Kimi 额度访问凭证被拒绝（401），请在账户页验证连接。") from exc
-        raise quota_http_error("Kimi 额度", exc.code, "请在账户页验证 Kimi 登录。") from exc
+        raise quota_http_error("Kimi 额度", exc.code, "请在账户页验证 Kimi 登录。", exc.headers) from exc
     except (OSError, http.client.IncompleteRead) as exc:
         raise TemporaryQuotaError("Kimi 额度服务暂时无法连接，请稍后重试。") from exc
     except ValueError as exc:
@@ -1299,7 +1312,7 @@ def _read_zcode_quota(request, timeout, *, monitor=False, allow_missing_endpoint
     except urllib.error.HTTPError as exc:
         if allow_missing_endpoint and exc.code in (404, 405):
             return None
-        raise quota_http_error(source, exc.code, auth_message) from exc
+        raise quota_http_error(source, exc.code, auth_message, exc.headers) from exc
     except (OSError, http.client.HTTPException) as exc:
         raise TemporaryQuotaError(f"{source} 网络连接中断或超时，请稍后刷新") from exc
     except ValueError as exc:
@@ -1432,6 +1445,55 @@ def _zcode_api_key(manual=None):
     return None, None
 
 
+def _parse_zcode_plan(response):
+    if not isinstance(response, dict) or not isinstance(response.get("data"), list):
+        raise ValueError("Invalid subscription list")
+    for plan in response["data"]:
+        if not isinstance(plan, dict) or str(plan.get("status", "")).upper() != "VALID":
+            continue
+        name = plan.get("productName")
+        until = None
+        # The provider's validity range ends in a Beijing local date or date and time.
+        match = re.search(r"(\d{4}-\d{2}-\d{2})(?:[ T](\d{2}:\d{2}:\d{2}))?\s*$",
+                          str(plan.get("valid") or ""))
+        if match:
+            stamp = match.group(1) + ("T" + match.group(2) if match.group(2) else "")
+            until = datetime.fromisoformat(stamp).replace(tzinfo=timezone(timedelta(hours=8))).timestamp()
+        return name if isinstance(name, str) else None, until
+    return None, None
+
+
+class _ZCodePlanCache:
+    """Keep only one plan in memory, scoped to the endpoint, credential and quota tier."""
+    def __init__(self):
+        self.identity = None
+        self.plan = (None, None)
+        self.check_after = 0
+
+    def get(self, root, key, level, headers, timeout):
+        identity = (root, hashlib.sha256(key.encode()).digest(), level)
+        until = self.plan[1]
+        if identity != self.identity or (until is not None and until <= time.time()):
+            self.identity = identity
+            self.plan = (None, None)
+            self.check_after = 0
+        if time.monotonic() < self.check_after or timeout <= 0:
+            return self.plan
+        try:
+            request = urllib.request.Request(root + ZCODE_SUB_PATH, headers=headers)
+            with _urlopen(request, timeout=min(3, timeout)) as response:
+                self.plan = _parse_zcode_plan(json.load(response))
+        except (OSError, http.client.HTTPException, RuntimeError, ValueError, OverflowError, RecursionError) as exc:
+            delay = retry_after_seconds(exc.headers) if isinstance(exc, urllib.error.HTTPError) else 0
+            self.check_after = time.monotonic() + max(300, delay)
+        else:
+            self.check_after = time.monotonic() + 900
+        return self.plan
+
+
+_zcode_plan_cache = _ZCodePlanCache()
+
+
 def _fetch_zcode_monitor(timeout=15, credential=None, *, allow_missing_endpoint=False):
     """用明文 apiKey 调 monitor 接口。返回 (windows, level, plan_name, until)。
     windows 为 None 表示不可用（回退旧路径）。"""
@@ -1441,6 +1503,7 @@ def _fetch_zcode_monitor(timeout=15, credential=None, *, allow_missing_endpoint=
     headers = {"Authorization": "Bearer " + key,
                "Accept": "application/json", "User-Agent": "ZCode/3.14.4"}
     request = urllib.request.Request(root + ZCODE_MONITOR_PATH, headers=headers)
+    deadline = time.monotonic() + timeout
     data = _read_zcode_quota(request, timeout, monitor=True, allow_missing_endpoint=allow_missing_endpoint)
     if data is None:
         return None, None, None, None
@@ -1450,16 +1513,12 @@ def _fetch_zcode_monitor(timeout=15, credential=None, *, allow_missing_endpoint=
     level = data.get("level")
     wins = []
     for x in limits:
-        # unit: 3=小时(number=小时数)， 6=周(number=周数)——与 magpie 的 zcodeSpan 一致
-        unit, n = x.get("unit"), x.get("number") or 0
-        if unit == 3:
-            tag = "%dh" % max(1, n)
-            secs = max(1, n) * 3600
-        elif unit == 6:
-            tag = "w"
-            secs = max(1, n) * 604800
-        else:
-            continue           # 其他（如月度 TIME_LIMIT）不展示
+        # unit 3 counts hours, unit 6 counts weeks. Ignore unrelated TIME_LIMIT entries.
+        factor = {3: 3600, 6: 604800}.get(_num(x.get("unit")))
+        if not factor:
+            continue
+        duration = _num(x.get("number"))
+        tag = _duration_tag(duration * factor if duration is not None else None)
         pct = _num(x.get("percentage"))
         usage = _num(x.get("usage"))
         remaining = _num(x.get("remaining"))
@@ -1481,37 +1540,27 @@ def _fetch_zcode_monitor(timeout=15, credential=None, *, allow_missing_endpoint=
     if not wins:
         return None, None, None, None
 
-    # 订阅到期（尽力而为，失败不影响额度）
-    until = None
-    plan_name = None
-    try:
-        with _urlopen(urllib.request.Request(
-                root + ZCODE_SUB_PATH, headers=headers), timeout=timeout) as r:
-            subs = json.load(r).get("data") or []
-        for s in subs:
-            if str(s.get("status", "")).upper() == "VALID":
-                plan_name = s.get("productName")
-                # valid: "2027-01-07 10:00:00-2027-04-07 10:00:00"（北京时间）
-                # 取末尾的完整日期时间（rfind 从后往前找第二个日期块）
-                m = re.search(r"(\d{4}-\d{2}-\d{2})(?:[ T](\d{2}:\d{2}:\d{2}))?\s*$",
-                              (s.get("valid") or "").strip())
-                if m:
-                    ds = m.group(1) + ("T" + m.group(2) if m.group(2) else "")
-                    try:
-                        until = datetime.fromisoformat(ds).replace(
-                            tzinfo=timezone(timedelta(hours=8))).timestamp()
-                    except ValueError:
-                        pass
-                break
-    except Exception:
-        pass
+    plan_name, until = _zcode_plan_cache.get(root, key, level, headers, deadline - time.monotonic())
     return wins, level, plan_name, until
 
 
 def window_tag(win):
-    """按窗口时长给个短标签：5 小时窗口 / 每周窗口。"""
-    secs = (win or {}).get("limit_window_seconds", 0)
-    return "5h" if secs and secs <= 18000 else "w"
+    if not isinstance(win, dict):
+        return ""
+    return _duration_tag(win.get("limit_window_seconds", win.get("secs")))
+
+
+def _duration_tag(seconds):
+    """Label only the supplied duration. Calendar months require an explicit monthly source."""
+    secs = _num(seconds)
+    if secs is None or secs <= 0 or not secs.is_integer():
+        return ""
+    if secs == 604800:
+        return "w"
+    for size, unit in ((86400, "d"), (3600, "h"), (60, "m")):
+        if secs % size == 0:
+            return f"{int(secs // size)}{unit}"
+    return f"{int(secs)}s"
 
 
 def fmt_countdown(reset_at):
@@ -1531,10 +1580,7 @@ def fmt_countdown_short(reset_at, now=None):
     remaining = reset_at - (time.time() if now is None else now)
     if 0 < remaining < 60:
         return "<1m"
-    secs = max(0, int(remaining))
-    d, secs = divmod(secs, 86400)
-    h, secs = divmod(secs, 3600)
-    m = secs // 60
+    d, h, m = countdown_parts(remaining)
     if d:
         return "%dd%dh" % (d, h) if h else "%dd" % d
     if h:
@@ -1554,6 +1600,9 @@ def quota_percent(used_percent, mode="remaining"):
     # Round once in hundredths. The two display modes must always sum to 100%.
     used = max(0, min(100, used))
     hundredths = int((Decimal(str(used)) * 100).to_integral_value(rounding=ROUND_HALF_UP))
+    if 0 < used < 100 and hundredths in (0, 10000):
+        # Retain the distinction between a tiny consumption and a truly unused quota.
+        return used if mode == "used" else 100 - used
     value = hundredths if mode == "used" else 10000 - hundredths
     return value // 100 if value % 100 == 0 else value / 100
 
@@ -1598,6 +1647,8 @@ def _taskbar_prefix(windows, window):
     if len(windows) == 2 and windows[0]["tag"] == "5h" and windows[1]["tag"] == "w":
         return ""
     tag = window["tag"]
+    if not tag:
+        return ""
     return ("周" if tag == "w" else str(tag)) + " "
 
 
@@ -1658,17 +1709,18 @@ def _display_windows(provider, data):
     for win in windows:
         if not isinstance(win, dict):
             continue
+        tag = win.get("tag") or window_tag(win)
         if provider == "zcode":
-            if win.get("tag", "月") == "月" and win.get("amount") is None:
+            if not tag and len(windows) == 1 and _num(data.get("used_percent")) is not None:
+                tag = "月"  # Legacy ZCode monthly response with top-level usage.
+            if tag == "月" and win.get("amount") is None:
                 win = dict(win, amount=data.get("limit"), amount_used=data.get("used"),
                            amount_left=data.get("remaining"))
             win = _glm_display_window(win)
         pct = _num(win.get("used_percent"))
         if pct is None:
             continue
-        w = dict(win, used_percent=pct)
-        w.setdefault("tag", window_tag(w) if provider == "codex" else "月")
-        valid.append(w)
+        valid.append(dict(win, used_percent=pct, tag=tag))
     # 普通会员或新套餐可能只返回月余额；仍在任务栏中显示，而不是留空。
     monthly = _num(data.get("used_ratio")) if provider == "kimi" else None
     if monthly is not None and len(valid) < 2 and not any(w["tag"] == "月" for w in valid):
@@ -1984,17 +2036,18 @@ class QuotaMeter:
 
         self.seg_windows = [_taskbar_windows(name, data) for name, data in
                             (("codex", self.data), ("kimi", self.kimi_data), ("zcode", self.zcode_data))]
-        self.seg_resets = [[w.get("reset_at") for w in wins] or [None] for wins in self.seg_windows]
+        self.seg_resets = [[_num(w.get("reset_at")) for w in wins] or [None] for wins in self.seg_windows]
         self._measure_rows()
 
     def _measure_rows(self):
+        self._last_layout = None
         # Reserve the stale mark so that a refresh failure never shifts the columns.
         self.label_w = max(self.font_top.measure(label) for label in ("codex*", "kimi*", "zcode*"))
         timer_w = max(self.font_cd.measure(text) for text in ("23h59m", "31d23h", "待刷新", "<1m"))
         # Reserve fixed space for the widest percentage even when today's reading is integral.
         widest_digit = max("0123456789", key=self.font_seg.measure)
         pair = widest_digit * 2
-        widest = max(("100%", f"{pair}.{pair}%"), key=self.font_seg.measure)
+        widest = max(("100%", f"{pair}.{pair}%", "<0.01%", ">99.99%"), key=self.font_seg.measure)
         self.seg_w = max(70, self.font_seg.measure(widest) + timer_w + 6)
         now = time.time()
         for windows in self.seg_windows:
@@ -2042,17 +2095,23 @@ class QuotaMeter:
 
     def _layout_rows(self, tb_h):
         """Draw the three quota rows; native embedding and the settings preview share this layout."""
-        if self.chip is not None:
-            self.canvas.coords(self.chip, *_rr_points(1, 1, self.width - 1, tb_h - 1, 7))
         if not hasattr(self, "seg_windows"):
             return
+        now = time.time()
+        # Anchor checks run every second. Rebuild only if the displayed clock changed,
+        # or if _measure_rows invalidated the layout after a data, theme or font change.
+        clocks = tuple(fmt_countdown_short(stamp, now) if stamp and stamp > now else ""
+                       for row in self.seg_resets for stamp in row)
+        if self._last_layout == (tb_h, clocks):
+            return
+        if self.chip is not None:
+            self.canvas.coords(self.chip, *_rr_points(1, 1, self.width - 1, tb_h - 1, 7))
         row_h = tb_h / len(self.row_items)
         linespace = max(self.font_seg.metrics("linespace"), self.font_cd.metrics("linespace"))
         bar_h = self._bar_height(row_h, linespace)
         zone_x = 5 + self.label_w + 4
         mode = self.quota_display()
         palette = self._provider_palette()
-        now = time.time()
         for i, (provider, error) in enumerate((("codex", self.error), ("kimi", self.kimi_error),
                                                ("zcode", self.zcode_error))):
             windows = self.seg_windows[i]
@@ -2099,6 +2158,7 @@ class QuotaMeter:
                 self.canvas.itemconfig(bar, fill=ink)
         if hasattr(self.canvas, "commit"):
             self.canvas.commit()
+        self._last_layout = (tb_h, clocks)
 
     @staticmethod
     def _remain_color(rem, provider, palette):
@@ -2148,6 +2208,9 @@ class MeterPreview(QuotaMeter):
         self._position()
 
     def _position(self, event=None):
+        # Tk can deliver a queued resize while the parent is destroying its children.
+        if not self.caption.winfo_exists() or not self.canvas.winfo_exists() or not self.tray.winfo_exists():
+            return
         strip_width = event.width if event else self.strip.winfo_width()
         if strip_width <= 1:
             strip_width = self.strip.winfo_reqwidth()
@@ -2262,6 +2325,7 @@ class TokenDuck(QuotaMeter):
         self._state_lock = threading.Lock()
         self._reset_checks = {}
         self._network_retries = {}
+        self._server_cooldown = {}
         self._cache_lock = threading.RLock()
 
     def _accept_quota(self, provider, data, *, new_connection=False):
@@ -2276,6 +2340,7 @@ class TokenDuck(QuotaMeter):
             setattr(self, error_field, None)
             self.last_success[provider] = now
             self._network_retries.pop(provider, None)
+            self._server_cooldown.pop(provider, None)
             if next_reset is not None:
                 self._reset_checks[provider] = next_reset
             else:
@@ -2293,13 +2358,19 @@ class TokenDuck(QuotaMeter):
                 raise RuntimeError("额度数据格式异常，请稍后刷新") from exc
             self._accept_quota(provider, data)
         except Exception as exc:
+            if isinstance(exc, _CodexAccountChanged):
+                self._forget_quota("codex")
             message = str(exc) if isinstance(exc, RuntimeError) else "读取失败，请稍后重试（%s）" % type(exc).__name__
             kind = issue_kind(exc)
             with self._state_lock:
                 setattr(self, _ACCOUNT_FIELDS[provider][1], message)
                 self.last_issues[provider] = {"kind": kind, "at": time.time()}
                 self._reset_checks.pop(provider, None)
-                if kind == "temporary":
+                retry_after = getattr(exc, "retry_after", 0)
+                if retry_after:
+                    self._server_cooldown[provider] = time.monotonic() + retry_after
+                    self._network_retries.pop(provider, None)
+                elif kind == "temporary":
                     previous = self._network_retries.get(provider, (0, 0))[1]
                     delay = min(60, max(5, previous * 2))
                     self._network_retries[provider] = (time.monotonic() + delay, delay)
@@ -2308,21 +2379,41 @@ class TokenDuck(QuotaMeter):
             _dbg("%s 获取失败: %s" % (provider, type(exc).__name__))
             return kind
 
+    def _can_read(self, provider, previous_issue, *, manual=False):
+        """Recheck after taking the platform lock: an earlier read may just have been rejected."""
+        with self._state_lock:
+            deadline = self._server_cooldown.get(provider)
+            if deadline is not None:
+                wait = math.ceil(deadline - time.monotonic())
+                if wait > 0:
+                    if manual:
+                        raise RuntimeError(f"服务要求暂缓请求，约 {wait} 秒后自动重试。")
+                    return False
+                del self._server_cooldown[provider]
+            issue = self.last_issues.get(provider)
+            # last_issues entries are replaced, never mutated. A fresh click after a denial is allowed.
+            return issue is previous_issue or not issue or issue["kind"] not in ("auth", "rate")
+
     def _schedule_refresh(self, providers=_ACCOUNT_FIELDS):
         """Share one worker per provider, with at most one outstanding follow-up."""
         with self._refresh_lock:
             if self.stop_event.is_set():
                 return ()
             for provider in providers:
+                with self._state_lock:
+                    deadline = self._server_cooldown.get(provider)
+                    if deadline is not None and deadline > time.monotonic():
+                        continue
+                    previous_issue = self.last_issues.get(provider)
                 if provider in self._refresh_workers:
                     self._refresh_pending.add(provider)
                     continue
-                worker = threading.Thread(target=self._refresh_worker, args=(provider,), daemon=True)
+                worker = threading.Thread(target=self._refresh_worker, args=(provider, previous_issue), daemon=True)
                 worker.start()
                 self._refresh_workers[provider] = worker
             return tuple(self._refresh_workers.values())
 
-    def _refresh_worker(self, provider):
+    def _refresh_worker(self, provider, previous_issue):
         while True:
             outcome = None
             try:
@@ -2330,7 +2421,7 @@ class TokenDuck(QuotaMeter):
                     # Requests made while waiting for a credential operation share the next read.
                     with self._refresh_lock:
                         self._refresh_pending.discard(provider)
-                    if not self.stop_event.is_set():
+                    if not self.stop_event.is_set() and self._can_read(provider, previous_issue):
                         outcome = self._fetch_provider(provider)
                         self._save_cache()
                 self._post_ui(self._data_updated)
@@ -2359,12 +2450,17 @@ class TokenDuck(QuotaMeter):
             self.last_issues.pop(provider, None)
             self._reset_checks.pop(provider, None)
             self._network_retries.pop(provider, None)
+            self._server_cooldown.pop(provider, None)
 
     def _check_one(self, provider, *, new_login=False):
+        with self._state_lock:
+            previous_issue = self.last_issues.get(provider)
         with self._provider_locks[provider]:
             if new_login:
                 self._forget_quota(provider)
                 self._save_cache(required=True)
+            elif not self._can_read(provider, previous_issue, manual=True):
+                return
             self._fetch_provider(provider)
             self._save_cache()
 
@@ -2419,6 +2515,8 @@ class TokenDuck(QuotaMeter):
                        or self.last_issues.get(p, {}).get("kind") not in ("auth", "rate")]
             else:
                 due = [p for p, (deadline, _) in self._network_retries.items() if deadline <= now]
+            due = [p for p in due if p not in self._server_cooldown]
+            due.extend(p for p, deadline in self._server_cooldown.items() if deadline <= now)
             for p in due:
                 if p in self._network_retries:
                     self._network_retries[p] = (float("inf"), self._network_retries[p][1])
@@ -2502,10 +2600,8 @@ class TokenDuck(QuotaMeter):
                         notes.append(datetime.fromtimestamp(until).strftime("订阅到期（登录记录）：%Y-%m-%d %H:%M"))
                     except (OSError, OverflowError, ValueError):
                         notes.append("订阅到期：暂未提供")
-                elif until is not None and until > 0:
-                    notes.append("订阅到期：待更新（登录记录已过期）")
                 else:
-                    notes.append("订阅到期：暂未提供")
+                    notes.append(CODEX_BILLING_ACTION)
             code_ratio = _num(data.get("code_used_ratio")) if provider == "kimi" else None
             if code_ratio is not None and code_ratio > 0:
                 # 这是消耗来源占比，不是可独立取补数的 Kimi Code 额度。
@@ -2631,6 +2727,9 @@ class TokenDuck(QuotaMeter):
                 self.menu.insert_separator(index)
             else:
                 text, heading = row
+                if not heading and text == CODEX_BILLING_ACTION:
+                    self.menu.insert_command(index, label="  " + text, command=self.open_codex_billing)
+                    continue
                 self.menu.insert_command(index, label=text if heading else "  "+text,
                                          state="disabled", font=("Microsoft YaHei UI", 9,
                                                                   "bold" if heading else "normal"))
@@ -2722,6 +2821,7 @@ class TokenDuck(QuotaMeter):
             area.pack_propagate(False)
             ttk.Label(area, textvariable=detail, wraplength=detail_width, justify="left").pack(anchor="w")
             if provider == "codex":
+                menu.add_command(label="查看 ChatGPT 账单…", command=self.open_codex_billing)
                 menu.add_command(label="官方登录…", command=self.connect_codex)
             else:
                 if provider == "kimi":
@@ -2969,13 +3069,40 @@ class TokenDuck(QuotaMeter):
                     changes = {field: {"key": key, "site": site}}
                 self._commit_connection(provider, data, lambda: ACCOUNT_STORE.update(changes))
 
+    def open_codex_billing(self):
+        try:
+            os.startfile(CODEX_BILLING_URL)
+        except OSError:
+            window = self._account_window
+            parent = window if window is not None and window.winfo_exists() else self.root
+            messagebox.showerror("打开账单失败", "请在浏览器打开 chatgpt.com，进入设置 → 账单。",
+                                 parent=parent)
+
+    def _check_interrupted_codex_login(self, previous):
+        """The official CLI can change its login file even when it exits unsuccessfully."""
+        with self._provider_locks["codex"]:
+            try:
+                current = _codex_login_identity(_read_codex_login())
+            except TemporaryQuotaError as exc:
+                # The official client may still be saving the same account.
+                with self._state_lock:
+                    self.error = str(exc)
+                    self.last_issues["codex"] = {"kind": "temporary", "at": time.time()}
+                self._save_cache()
+                return
+            except QuotaAuthError:
+                current = None
+            if current is not None and current == previous:
+                return
+            self._forget_quota("codex")
+            with self._state_lock:
+                self.error = ("Codex 登录已变更，请验证当前账号。" if current else
+                              "未找到可用的 Codex 登录，请在官方客户端确认登录。")
+                self.last_issues["codex"] = {"kind": "auth", "at": time.time()}
+            self._save_cache(required=True)
+
     def connect_codex(self):
         if "codex" in self._account_busy:
-            return
-        if os.path.exists(AUTH_PATH):
-            self._account_notices["codex"] = (
-                "已有官方登录记录。请在 Codex 官方客户端完成续登或切换账号，再点“验证连接”。")
-            self._update_account_status()
             return
         official = os.path.join(os.environ.get("LOCALAPPDATA", ""), "Programs", "OpenAI", "Codex", "bin", "codex.exe")
         command = official if os.path.isfile(official) else shutil.which("codex.exe")
@@ -2986,23 +3113,17 @@ class TokenDuck(QuotaMeter):
                 self._open_login_link("codex", "https://developers.openai.com/codex/cli/")
             return
 
-        if not messagebox.askokcancel(
-                "Codex 官方登录", "将启动官方 CLI 并在浏览器登录。此操作可能改变本机 Codex 登录状态。继续吗？",
-                default="cancel", parent=self._account_window):
+        existing = os.path.exists(AUTH_PATH)
+        prompt = ("本机已有 Codex 登录记录。重新登录可能中断正在运行的 Codex 会话，取消后也可能需要重新授权。"
+                  "\n\n只查到期日可选“查看 ChatGPT 账单”。重新登录不保证更新订阅日期。\n\n确定要在浏览器重新登录吗？"
+                  if existing else "将启动官方 CLI 并在浏览器登录。此操作可能改变本机 Codex 登录状态。继续吗？")
+        if not messagebox.askokcancel("Codex 官方登录", prompt, default="cancel", parent=self._account_window):
             return
-        if os.path.exists(AUTH_PATH):
+        if not existing and os.path.exists(AUTH_PATH):
             self.verify_account("codex")
             return
-        try:
-            process = subprocess.Popen([command, "login"], stdin=subprocess.DEVNULL,
-                                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                                       creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-        except OSError:
-            self._account_notices["codex"] = "未能启动官方 Codex CLI，请检查安装后重试。"
-            self._update_account_status()
-            return
         cancelled = threading.Event()
-        attempt = self._codex_login = (process, cancelled)
+        attempt = self._codex_login = [None, cancelled]
 
         def verifying():
             if self._codex_login is attempt:
@@ -3011,16 +3132,38 @@ class TokenDuck(QuotaMeter):
                 self._update_account_status()
 
         def login():
-            try:
-                code = process.wait(timeout=600)
-            except subprocess.TimeoutExpired:
-                process.kill()
-                process.wait()
-                raise RuntimeError("官方登录已超时，可以重新发起登录。")
+            previous = None
+            if existing:
+                try:
+                    previous = _codex_login_identity(_read_codex_login())
+                except (TemporaryQuotaError, QuotaAuthError):
+                    pass
             if cancelled.is_set():
                 raise RuntimeError("已取消本次官方登录。")
-            if code:
-                raise RuntimeError("官方登录未完成。可以重新登录，或验证现有连接。")
+            try:
+                process = subprocess.Popen([command, "login"], stdin=subprocess.DEVNULL,
+                                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            except OSError as exc:
+                raise RuntimeError("未能启动官方 Codex CLI，请检查安装后重试。") from exc
+            attempt[0] = process
+            try:
+                if cancelled.is_set() and process.poll() is None:
+                    process.terminate()
+                try:
+                    code = process.wait(timeout=600)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait()
+                    raise RuntimeError("官方登录已超时，可以重新发起登录。")
+                if cancelled.is_set():
+                    raise RuntimeError("已取消本次官方登录。")
+                if code:
+                    raise RuntimeError("官方登录未完成。可以重新登录，或验证现有连接。")
+            except (OSError, RuntimeError):
+                if existing or os.path.exists(AUTH_PATH):
+                    self._check_interrupted_codex_login(previous)
+                raise
             self._post_ui(verifying)
             self._check_one("codex", new_login=True)
 
@@ -3034,11 +3177,12 @@ class TokenDuck(QuotaMeter):
         if self._codex_login is None:
             return
         process, cancelled = self._codex_login
-        if process.poll() is not None or cancelled.is_set():
+        if cancelled.is_set() or (process is not None and process.poll() is not None):
             return
         cancelled.set()
         try:
-            process.terminate()
+            if process is not None:
+                process.terminate()
         except OSError:
             if process.poll() is None:
                 cancelled.clear()
@@ -3387,6 +3531,11 @@ def self_check():
         report["kimi_monthly_billing_boundary"] = _kimi_billing_reset(plan, time.time()) == reset
         info = _parse_kimi_web_quota({"ratelimitCode5h": {"ratio": .0125}})
         report["kimi_fractional_usage"] = info["windows"][0]["used_percent"] == 1.25
+        report["tiny_usage_distinguishable"] = (
+            format_percent(quota_percent(.001, "used")) == "<0.01%" and
+            format_percent(quota_percent(.001)) == ">99.99%")
+        report["period_labels_from_duration"] = (
+            window_tag({"limit_window_seconds": 86400}) == "1d" and window_tag({}) == "")
         request = urllib.request.Request(USAGE_URL, headers={"Authorization": "Bearer synthetic"})
         try:
             _SameOriginRedirect().redirect_request(request, None, 302, "redirect", {}, "https://example.invalid/")
@@ -3514,6 +3663,12 @@ def self_check():
             report["menu_plans_credits_expiry_visible"] = (any("Codex · Plus" in s for s in labels) and
                 any("额外点数余额：20" in s for s in labels) and any("订阅到期：" in s for s in labels))
             report["codex_subscription_expiry_visible"] = any("订阅到期（登录记录）：" in s for s in labels)
+            bar.data["subscription_until"] = time.time() - 86400
+            bar.update_menu_details()
+            report["expired_snapshot_offers_billing"] = any(
+                bar.menu.type(i) == "command" and bar.menu.entrycget(i, "label").strip() == CODEX_BILLING_ACTION
+                and bar.menu.entrycget(i, "state") == "normal" and bool(bar.menu.entrycget(i, "command"))
+                for i in range(bar._menu_detail_count))
             bar.show_display_settings(hidden=True)
             report["automatic_network_default"] = (bar._network_buttons["auto"].instate(["selected"])
                                                    and bar._proxy_entry.instate(["disabled"]))

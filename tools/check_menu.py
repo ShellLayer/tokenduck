@@ -60,6 +60,14 @@ def main():
             assert max(widths) <= round(420*scale)
             reports.append({"mode": mode, "stale": stale, "scale": round(scale, 2),
                             "detail_rows": bar._menu_detail_count, "max_text_width": max(widths)})
+        bar.data["subscription_until"] = now-86400
+        bar.update_menu_details()
+        billing = next(i for i in range(bar._menu_detail_count) if bar.menu.type(i) == "command"
+                       and bar.menu.entrycget(i, "label").strip() == app.CODEX_BILLING_ACTION)
+        with patch.object(app.os, "startfile") as launch, patch.object(app, "subprocess") as cli:
+            bar.menu.invoke(billing)
+            launch.assert_called_once_with(app.CODEX_BILLING_URL)
+            cli.Popen.assert_not_called()
         with tempfile.TemporaryDirectory() as directory, patch.object(app, "DATA_DIR", directory), \
                 patch.object(app, "CONFIG_PATH", str(Path(directory)/"config.json")):
             for mode in ("used", "remaining"):

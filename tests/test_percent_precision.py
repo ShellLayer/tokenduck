@@ -37,6 +37,19 @@ class PercentPrecisionTests(unittest.TestCase):
         self.assertEqual(win["amount_used"], 575)
         self.assertNotIn("derived_used", win)
 
+    def test_tiny_usage_is_distinct_from_full_and_empty_in_both_modes(self):
+        self.bar.kimi_data = {"windows": [{"tag": "5h", "used_percent": 99.999}],
+                              "used_ratio": .00001, "code_used_ratio": .00001}
+        for mode, short, monthly in (("remaining", "<0.01%", ">99.99%"), ("used", ">99.99%", "<0.01%")):
+            text = self.menu(mode)
+            self.assertEqual(self.bar.canvas.items["pct1-0"]["text"], f"5h {short}")
+            self.assertEqual(self.bar.canvas.items["pct1-1"]["text"], f"月 {monthly}")
+            self.assertIn(monthly, text)
+            self.assertIn("消耗月总额度的 <0.01%", text)
+        self.bar.kimi_data = {"used_ratio": 0}
+        self.assertIn("月总额度：剩余 100%", self.menu("remaining"))
+        self.assertIn("月总额度：已用 0%", self.menu("used"))
+
     def test_only_an_integer_shortfall_of_one_is_reconciled(self):
         for total, left, used in ((100, 40, 60), (100, 40, 58), (100, 40, 61), (100, 40.5, 58.5)):
             with self.subTest(total=total, left=left, used=used):
@@ -74,7 +87,7 @@ class PercentPrecisionTests(unittest.TestCase):
     def test_integer_fraction_and_stale_transitions_do_not_move_slots(self):
         positions = set()
         with patch.object(app.time, "time", return_value=1000):
-            for used in (0, 0.01, 10.5, 90.75, 100):
+            for used in (0, 0.001, 0.01, 10.5, 90.75, 99.999, 100):
                 self.bar.kimi_data = {"windows": [{"tag": "5h", "used_percent": used, "reset_at": 87340}],
                                       "used_ratio": .1201, "reset_at": 86400 * 31 + 90000}
                 for mode in ("remaining", "used"):

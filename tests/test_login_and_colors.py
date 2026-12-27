@@ -12,6 +12,7 @@ from unittest.mock import Mock, patch
 
 import quota_colors as colors
 import tokenduck as app
+from test_codex_recovery import login
 from test_tokenduck import bare_bar, User32
 
 
@@ -19,8 +20,12 @@ class AccountActions(unittest.TestCase):
     def setUp(self):
         self.bar = bare_bar()
         sandbox = self.enterContext(tempfile.TemporaryDirectory())
-        self.enterContext(patch.dict(os.environ, {"LOCALAPPDATA": sandbox, "CODEX_HOME": sandbox, "PATH": ""}))
+        self.enterContext(patch.dict(os.environ, {"LOCALAPPDATA": sandbox, "APPDATA": sandbox,
+                                                 "CODEX_HOME": sandbox, "ZCODE_HOME": sandbox, "PATH": ""}))
         self.enterContext(patch.object(app, "AUTH_PATH", str(Path(sandbox) / "auth.json")))
+        self.enterContext(patch.object(app, "DATA_DIR", sandbox))
+        self.enterContext(patch.object(app, "CACHE_PATH", str(Path(sandbox) / "cache.json")))
+        self.enterContext(patch.object(app, "_urlopen", side_effect=AssertionError("Unexpected network request")))
         self.enterContext(patch.object(app, "subprocess"))
         app.subprocess.TimeoutExpired = subprocess.TimeoutExpired
         self.cli = app.subprocess.Popen
@@ -73,25 +78,61 @@ class AccountActions(unittest.TestCase):
 
     def test_existing_login_is_preserved_when_verifying_or_declining_relogin(self):
         Path(app.AUTH_PATH).write_text("fixture", encoding="utf8")
+        app.messagebox.askokcancel.return_value = False
         self.bar.connect_codex()
         self.cli.assert_not_called()
-        self.assertIn("官方客户端", self.bar._account_notices["codex"])
+        self.assertIn("重新登录", app.messagebox.askokcancel.call_args.args[1])
+        self.assertEqual(app.messagebox.askokcancel.call_args.kwargs["default"], "cancel")
+        self.assertEqual(Path(app.AUTH_PATH).read_text(), "fixture")
         Path(app.AUTH_PATH).unlink()
         app.messagebox.askokcancel.return_value = False
         self.bar.connect_codex()
         self.cli.assert_not_called()
         self.assertFalse(self.bar._account_busy)
 
+    def test_confirmed_relogin_starts_one_official_command_and_rechecks_usage(self):
+        Path(app.AUTH_PATH).write_text("fixture", encoding="utf8")
+        app.messagebox.askokcancel.return_value = True
+        self.cli.side_effect = [Mock(wait=Mock(return_value=0))]
+        with patch.object(self.bar, "_check_one") as verify:
+            self.bar.connect_codex()
+            self.bar.connect_codex()
+            self.finish()
+        self.cli.assert_called_once()
+        self.assertEqual(self.cli.call_args.args[0][-1], "login")
+        verify.assert_called_once_with("codex", new_login=True)
+
+    def test_bill_link_is_independent_of_official_cli(self):
+        with patch.object(app.os, "startfile", create=True) as launch:
+            self.bar.open_codex_billing()
+            launch.assert_called_once_with("https://chatgpt.com/#settings/Billing")
+        self.cli.assert_not_called()
+
+    def test_billing_error_after_closing_accounts_uses_live_parent(self):
+        self.bar._account_window = Mock()
+        self.bar._account_window.winfo_exists.return_value = False
+        with patch.object(app.os, "startfile", create=True, side_effect=OSError()):
+            self.bar.open_codex_billing()
+        self.assertIs(app.messagebox.showerror.call_args.kwargs["parent"], self.bar.root)
+        self.cli.assert_not_called()
+
     def test_cancel_only_stops_this_pending_login_and_reenables_verification(self):
         done = threading.Event()
+        waiting = threading.Event()
+
+        def wait(timeout):
+            waiting.set()
+            return done.wait(3) and 1
+
         process = Mock()
         process.poll.return_value = None
-        process.wait.side_effect = lambda timeout: done.wait(3) and 1
+        process.wait.side_effect = wait
         process.terminate.side_effect = done.set
         self.cli.side_effect = [process]
         old = self.bar.data
         with patch.object(app, "fetch_usage") as fetch:
             self.bar.connect_codex()
+            self.assertTrue(waiting.wait(2))
             self.bar._cancel_codex_login()
             self.bar._cancel_codex_login()
             self.finish()
@@ -104,6 +145,82 @@ class AccountActions(unittest.TestCase):
             self.bar.verify_account("codex")
             self.finish()
             fetch.assert_called_once()
+
+    def test_failed_relogin_preserves_only_matching_account_readings(self):
+        path = Path(app.AUTH_PATH)
+        self.bar._save_cache = app.TokenDuck._save_cache.__get__(self.bar)
+        old = self.bar.data
+        for replacement, expected in ((login(2), True), (login(2, user="other-user"), False),
+                                       (login(2, account="other-account"), False), (None, False)):
+            with self.subTest(same_identity=expected):
+                path.write_text(json.dumps(login()), encoding="utf8")
+                self.bar._accept_quota("codex", old)
+                self.bar._save_cache()
+
+                def wait(timeout):
+                    if replacement is None:
+                        path.unlink()
+                    else:
+                        path.write_text(json.dumps(replacement), encoding="utf8")
+                    return 1
+
+                self.cli.side_effect = [Mock(wait=Mock(side_effect=wait))]
+                self.bar.connect_codex()
+                self.finish()
+                self.assertIn("未完成", self.bar._account_notices["codex"])
+                self.assertEqual(self.bar.data is old, expected)
+                self.assertEqual(self.bar.error is None, expected)
+                cached = app.load_usage_cache()
+                self.assertEqual("data" in cached["codex"], expected)
+                self.assertTrue(all("data" in cached[p] for p in ("kimi", "zcode")))
+                self.assertNotIn("fixture-", Path(app.CACHE_PATH).read_text(encoding="utf8"))
+
+    def test_cancel_after_official_login_disappears_marks_account_unavailable(self):
+        path = Path(app.AUTH_PATH)
+        path.write_text(json.dumps(login()), encoding="utf8")
+        waiting, terminated = threading.Event(), threading.Event()
+
+        def wait(timeout):
+            path.unlink()
+            waiting.set()
+            return terminated.wait(3) and 1
+
+        process = Mock()
+        process.poll.return_value = None
+        process.wait.side_effect = wait
+        process.terminate.side_effect = terminated.set
+        self.cli.side_effect = [process]
+        self.bar.connect_codex()
+        self.assertTrue(waiting.wait(2))
+        self.bar._cancel_codex_login()
+        self.finish()
+        self.assertIsNone(self.bar.data)
+        self.assertNotIn("codex", self.bar.last_success)
+        self.assertIn("取消", self.bar._account_notices["codex"])
+        self.assertEqual(self.bar.last_issues["codex"]["kind"], "auth")
+        self.bar._save_cache.assert_called_once_with(required=True)
+
+    def test_unreadable_login_during_cancel_keeps_reading_marked_as_stale(self):
+        old = self.bar.data
+        with patch.object(app, "_read_codex_login", side_effect=app.TemporaryQuotaError("busy")):
+            self.bar._check_interrupted_codex_login(("test-account", "test-user"))
+        self.assertIs(self.bar.data, old)
+        self.assertEqual(self.bar.error, "busy")
+        self.assertEqual(self.bar.last_issues["codex"]["kind"], "temporary")
+
+    def test_switched_login_during_successful_read_discards_outdated_reply(self):
+        fresh = {"plan_type": "plus", "rate_limit": {"primary_window": {"used_percent": 42}}}
+        original, other = login()["tokens"], login(account="another-account")["tokens"]
+        with patch.object(app, "_read_codex_login", side_effect=[original, other]), \
+             patch.object(app, "_read_quota_json", return_value=fresh) as fetch:
+            self.bar._check_one("codex")
+        fetch.assert_called_once()
+        self.assertIsNone(self.bar.data)
+        self.assertIn("切换", self.bar.error)
+        self.assertEqual(self.bar.last_issues["codex"]["kind"], "temporary")
+        self.assertNotIn("codex", self.bar.last_success)
+        self.assertIsNotNone(self.bar.kimi_data)
+        self.assertIsNotNone(self.bar.zcode_data)
 
     def test_browser_permission_is_committed_after_success_and_preserves_other_settings(self):
         complete = threading.Event()

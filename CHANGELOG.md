@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.7.2 — 2026-12-28
+
+- Show nonstandard quota periods using their reported durations, align countdowns between the taskbar and menu, and distinguish tiny readings from exactly zero or full capacity.
+- Skip redundant layout work when the clock text is unchanged. Fixed a settings preview callback that could run while its controls were being destroyed.
+- Honor provider retry deadlines, suppress duplicate queued reads after authentication or rate-limit failures and tolerate transient Windows proxy probe failures.
+- Keep GLM quota polling live while reusing plan details for up to 15 minutes. Ignore old Codex replies if the official account changes during a request, and recheck local identity after interrupted sign-in.
+
+## 0.7.1 — 2026-12-27
+
+- When a matched Codex login record has no current subscription date, offer a ChatGPT billing shortcut in the taskbar menu and account manager.
+- Allow explicit Codex sign-in even with an existing login record. Warn about active sessions and default to cancel. Checking quota and opening billing do not start a new login.
+
 ## 0.7.0 — 2026-12-26
 
 - Added automatic Windows proxy selection, direct connections and an explicit HTTP CONNECT proxy. Automatic mode is the default for upgrades and fresh installs. Inherited proxy environment variables no longer determine the route.

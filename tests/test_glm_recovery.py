@@ -16,6 +16,7 @@ class GlmRecoveryTests(unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
+        self.enterContext(patch.object(app, "_zcode_plan_cache", app._ZCodePlanCache()))
         self.desktop_login = Path(directory.name, "session.json")
         self.desktop_login.write_text(json.dumps({"zcodejwttoken": "fixture",
                                                 "oauth:bigmodel:access_token": "fixture"}), encoding="utf-8")
@@ -40,6 +41,55 @@ class GlmRecoveryTests(unittest.TestCase):
                           (app.ZCODE_MONITOR_PATH, app.ZCODE_MONITOR_PATH, app.ZCODE_SUB_PATH)])
         self.assertEqual(result["windows"][0]["used_percent"], 25)
         self.decrypt.assert_not_called()
+
+    def test_each_read_fetches_quota_but_plan_query_is_bounded_and_scoped(self):
+        def quota(pct, level="pro"):
+            return {"level": level, "limits": [{"unit": 3, "number": 5, "percentage": pct}]}
+
+        def subscription(name):
+            return io.StringIO(json.dumps({"data": [{"status": "VALID", "productName": name,
+                                                     "valid": "2099-11-13 10:00:00"}]}))
+
+        with patch.object(app, "_read_zcode_quota", side_effect=[quota(1), quota(2), quota(3), quota(4),
+                                                                quota(5, "max")]) as monitor, \
+             patch.object(app, "_urlopen", side_effect=[subscription("A"), TimeoutError(),
+                                                       subscription("B"), subscription("C")]) as plans:
+            first = app.fetch_zcode_quota()
+            second = app.fetch_zcode_quota()
+            self.assertEqual(plans.call_count, 1)
+            self.assertEqual((first["plan_name"], second["plan_name"]), ("A", "A"))
+            self.assertEqual(second["windows"][0]["used_percent"], 2)
+            self.key.return_value = ("different", "https://open.bigmodel.cn")
+            other = app.fetch_zcode_quota()
+            self.assertIsNone(other["plan_name"])
+            self.assertIsNone(other["until"])
+            self.key.return_value = ("different", "https://api.z.ai")
+            self.assertEqual(app.fetch_zcode_quota()["plan_name"], "B")
+            self.assertEqual(app.fetch_zcode_quota()["plan_name"], "C")
+        self.assertEqual(monitor.call_count, 5)
+        self.assertTrue(all(0 < call.kwargs["timeout"] <= 3 for call in plans.call_args_list))
+        self.assertNotIn("different", repr(vars(app._zcode_plan_cache)))
+
+    def test_plan_expiry_or_cooldown_rechecks_only_when_due(self):
+        cache = app._zcode_plan_cache
+        error = urllib.error.HTTPError("https://example.invalid", 429, "", {"Retry-After": "600"}, None)
+        self.addCleanup(error.close)
+        valid = io.StringIO('{"data":[{"status":"VALID","productName":"A","valid":"2030-04-05"}]}')
+        with patch.object(app.time, "time", return_value=1000) as now, \
+             patch.object(app.time, "monotonic", return_value=100) as mono, \
+             patch.object(app, "_urlopen", side_effect=[valid, error, io.StringIO('{"data":[]}')]) as read:
+            def get():
+                return cache.get("https://example.invalid", "test", "pro", {}, 10)
+            name, end = get()
+            self.assertEqual(name, "A")
+            now.return_value = end
+            self.assertEqual(get(), (None, None))
+            mono.return_value = 699
+            self.assertEqual(get(), (None, None))
+            self.assertEqual(read.call_count, 2)
+            mono.return_value = 700
+            self.assertEqual(get(), (None, None))
+            self.assertEqual(read.call_count, 3)
 
     def test_monitor_failure_does_not_replace_short_windows_with_monthly_fallback(self):
         for code, kind in ((401, "auth"), (403, "read"), (408, "temporary"), (429, "rate"), (503, "temporary")):

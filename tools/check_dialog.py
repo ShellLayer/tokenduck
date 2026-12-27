@@ -86,6 +86,17 @@ def check_connection_menu(bar, user32):
     """Exercise keyboard invocation and guard against spurious closure on a data update."""
     user32.EndMenu.argtypes = []
     bar.show_account_settings()
+    codex = bar._account_buttons["codex"][1]
+    methods = codex.nametowidget(str(codex["menu"]))
+    with patch.object(app.os.path, "exists", return_value=True), \
+         patch.object(app.os.path, "isfile", return_value=True), \
+         patch.object(app.messagebox, "askokcancel", return_value=False) as confirm, \
+         patch.object(app.os, "startfile") as launch:
+        methods.invoke("官方登录…")
+        confirm.assert_called_once()
+        assert "重新登录" in confirm.call_args.args[1]
+        methods.invoke("查看 ChatGPT 账单…")
+        launch.assert_called_once_with(app.CODEX_BILLING_URL)
     button = bar._account_buttons["kimi"][1]
     samples = []
 

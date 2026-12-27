@@ -127,6 +127,18 @@ class KimiBillingTests(unittest.TestCase):
         self.assertEqual(self.read()["reset_at"], BILLING)
         self.assertEqual(self.calls.count(app.KIMI_SUBSCRIPTION_URL), 2)
 
+    def test_plan_delay_leaves_kimi_quota_reads_active(self):
+        self.extra = HTTPError("https://example.invalid", 429, "", {"Retry-After": "600"}, None)
+        self.addCleanup(self.extra.close)
+        self.assertEqual(self.read()["reset_at"], EXPIRY)
+        self.extra = plan()
+        self.elapsed.return_value += 301
+        self.assertEqual(self.read()["reset_at"], EXPIRY)
+        self.elapsed.return_value += 300
+        self.assertEqual(self.read()["reset_at"], BILLING)
+        self.assertEqual(self.calls.count(app.KIMI_QUOTA_URL), 3)
+        self.assertEqual(self.calls.count(app.KIMI_SUBSCRIPTION_URL), 2)
+
     def test_new_token_for_same_account_reuses_metadata_but_new_cycle_does_not(self):
         self.read()
         self.cred["access_token"] = token(NOW+7200)

@@ -205,7 +205,7 @@ class TaskbarCanvas:
     def ensure_window(self, force=False):
         if self._closed or self._geometry is None:
             return False
-        if not force and self.hwnd and time.monotonic() < self._next_host_check:
+        if not force and time.monotonic() < self._next_host_check:
             return False
         self._next_host_check = time.monotonic()+0.5
         shell = self.u.FindWindowW("Shell_TrayWnd", None)
