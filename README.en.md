@@ -41,6 +41,8 @@ The classic palette uses Codex green, Kimi blue and GLM purple, as shown above. 
 
 The standard two columns show 5-hour and weekly quotas. Single windows and other combinations show the reported period when available. A red percentage remains visible when a bar runs empty. Tiny readings that would round to zero show as `<0.01%`, with `>99.99%` in the opposite mode. Display settings preview the shared layout with sample readings at the current taskbar height.
 
+Adjust **显示宽度** with the slider or a pixel value. Select **自动** to restore automatic sizing. Narrow layouts keep percentages and shorten or omit countdowns. Right-click for the detailed times.
+
 Whole percentages appear as `80%`, fractional percentages as `85.50%`. GLM uses counts to calculate percentages when available. If the reported integer counts add up to exactly one credit below the total, TokenDuck keeps the reported balance and displays total minus remaining as used, marked **折算** (derived). The cache retains the original counts.
 
 Kimi monthly percentages and counts follow the selected remaining/used mode. Code usage is part of the monthly total. Counters from a different reset cycle are excluded. The Kimi label turns red when the current monthly allowance runs out, even if a shorter window still has capacity. Add-on credits are separate.

@@ -225,6 +225,13 @@ def main():
             assert preview.width + preview.tray.winfo_reqwidth() <= preview.strip.winfo_width()
             providers["codex"].invoke()
             providers["zcode"].invoke()
+            old_width = bar.width
+            bar._width_slider.set(preview.min_width + 1)
+            assert not bar._width_auto.instate(["selected"])
+            assert preview.width == preview.min_width + 1 == int(bar._settings_fields["meter_width"].get())
+            assert bar.width == old_width and bar.cfg["meter_width"] == 0
+            bar._width_auto.invoke()
+            assert preview.width == preview.auto_width
             for option in bar._settings_options.values():
                 assert option.instate(["!selected"])
                 option.invoke()
@@ -263,6 +270,10 @@ def main():
                 picker.swatches[0].invoke()
             assert picker.scheme.get() == "custom" and picker.custom[0] == chosen
             assert bar.cfg == app.DEFAULT_CONFIG
+            target = preview.min_width + 13
+            bar._settings_fields["meter_width"].set(str(target))
+            assert preview.width == bar._width_slider.get() == target
+            assert bar.cfg["meter_width"] == 0
             bar._network_buttons["custom"].invoke()
             bar._proxy_entry.insert(0, "http://127.0.0.1:8123")
             assert preview.canvas.itemcget(preview.bars[0][0][1], "fill") == quota_palette(
@@ -270,6 +281,7 @@ def main():
             end_watch("settings")
             bar._settings_save_button.invoke()
             cfg = app.load_config()
+            assert cfg["meter_width"] == target == bar.width
             assert cfg["smart_refresh"] and cfg["notify_recovery"]
             assert (cfg["network_mode"], cfg["proxy_address"]) == ("custom", "127.0.0.1:8123")
             assert app._network_route == ("custom", "127.0.0.1:8123")
@@ -278,20 +290,26 @@ def main():
             assert not bar._settings_window.winfo_exists()
             bar.show_display_settings(hidden=True)
             assert bar._network_buttons["custom"].instate(["selected"])
+            assert bar._settings_preview.width == target
+            assert not bar._width_auto.instate(["selected"])
+            bar._width_auto.invoke()
             assert all(b.instate(["selected"]) for b in bar._settings_options.values())
             bar._network_buttons["auto"].invoke()
             assert bar._settings_palette.choices["custom"].instate(["selected"])
             bar._settings_palette.choices["coast"].invoke()
             bar._settings_window.destroy()
+            assert app.load_config()["meter_width"] == target == bar.width
             assert bar.cfg["palette"] == cfg["palette"] == app.load_config()["palette"]
             assert app.load_config()["network_mode"] == "custom"
             bar.show_display_settings(hidden=True)
+            bar._width_auto.invoke()
             bar._network_buttons["auto"].invoke()
             for option in bar._settings_options.values():
                 option.invoke()
             bar._settings_providers["zcode"].invoke()
             bar._settings_save_button.invoke()
             assert app.enabled_providers(app.load_config()) == ("codex", "kimi")
+            assert app.load_config()["meter_width"] == 0 and bar.width == bar.auto_width
             assert not bar.cfg["smart_refresh"] and not bar.cfg["notify_recovery"]
             assert bar.canvas.itemcget(bar.row_items[2][0], "state") == "hidden"
             bar.show_display_settings(hidden=True)
@@ -366,6 +384,7 @@ def main():
                               "keyboard_connection_menu_stable": True, "glm_explicit_destination": True,
                               "palette_preview_save_cancel_and_native_bar": True,
                               "provider_selection_and_refresh_options_persist": True,
+                              "width_slider_entry_save_cancel_and_auto": True,
                               "single_provider_busy_to_verified_in_open_dialog": True,
                               "key_failure_retry_and_reopen_during_verification": True,
                               "mode_buttons_and_save_work": True, "post_opening_show_hide_resize_events": len(flickers),

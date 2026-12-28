@@ -51,7 +51,7 @@ from quota_errors import (ISSUE_LABELS, QuotaAuthError, QuotaRateLimitError, Tem
 from quota_colors import (PalettePicker, SCHEMES, blend as _blend, contrast_text_color as _contrast_text_color,
                           quota_palette as _quota_palette, valid_custom)
 
-APP_VERSION = "0.8.0"
+APP_VERSION = "0.8.1"
 RESOURCE_DIR = os.path.dirname(os.path.abspath(__file__))
 APP_DIR = os.path.dirname(sys.executable) if getattr(sys, "frozen", False) else RESOURCE_DIR
 # 敏感数据（登录令牌）统一放 %APPDATA%，避免桌面目录被 OneDrive 等网盘同步上云
@@ -96,6 +96,7 @@ DEFAULT_CONFIG = {
     "proxy_address": "",
     "interval_minutes": 5,   # 自动刷新间隔
     "offset_x": 8,           # 与托盘图标区间的像素间距
+    "meter_width": 0,       # 0 为自动，否则为额度区域的目标像素宽度
     "font_size": 9,          # 上限；任务栏放不下三行时会自动缩小
     "data_font_size": 8,     # 常驻额度文字大小，按任务栏高度自动缩小
     "quota_display": "remaining",  # remaining=剩余，used=已用；统一百分比和进度条口径
@@ -174,10 +175,15 @@ def _migrate_config_key(config, source):
     config.pop("kimi_api_key", None)
 
 
+def _meter_width(value):
+    return value if type(value) is int and 120 <= value <= 2048 else 0
+
+
 def save_config(config):
     """公开设置不保存 key 或令牌。"""
     safe = {k: config.get(k, value) for k, value in DEFAULT_CONFIG.items()}
     safe["enabled_providers"] = list(enabled_providers(config))
+    safe["meter_width"] = _meter_width(safe["meter_width"])
     if safe["proxy_address"]:
         try:
             safe["proxy_address"] = proxy_address(safe["proxy_address"])
@@ -225,6 +231,7 @@ def load_config():
         except (TypeError, ValueError, OverflowError):
             cfg[key] = DEFAULT_CONFIG[key]
     cfg["offset_x"] = max(0, cfg["offset_x"])
+    cfg["meter_width"] = _meter_width(cfg.get("meter_width"))
     for key in ("background", "text_color"):
         value = cfg.get(key)
         if not isinstance(value, str) or (value and not re.fullmatch(r"#[0-9a-fA-F]{6}", value)):
@@ -1620,6 +1627,20 @@ def fmt_countdown_short(reset_at, now=None):
     return "%dm" % m
 
 
+def _fit_timer(text, reset, now, available, font):
+    """Keep the exact clock when it fits. Compact estimates are explicit upper bounds."""
+    if not text or font.measure(text) <= available:
+        return text
+    if reset and reset > now and text[-1] in "dhm":
+        seconds = reset - now
+        size, unit = (86400, "d") if seconds >= 86400 else (3600, "h")
+        if seconds >= size:
+            short = f"≤{math.ceil(seconds / size)}{unit}"
+            if font.measure(short) <= available:
+                return short
+    return ""
+
+
 def _remain(used_percent):
     return quota_percent(used_percent)
 
@@ -2219,11 +2240,16 @@ class QuotaMeter:
         widest_digit = max("0123456789", key=self.font_seg.measure)
         pair = widest_digit * 2
         widest = max(("100%", f"{pair}.{pair}%", "<0.01%", ">99.99%"), key=self.font_seg.measure)
-        self.seg_w = max(70, self.font_seg.measure(widest) + timer_w + 6)
+        natural_slot = max(70, self.font_seg.measure(widest) + timer_w + 6)
+        minimum_zone = 0
+        self._value_widths = {}
         now = time.time()
-        for windows in self.seg_windows:
-            for window in windows:
+        for i, windows in enumerate(self.seg_windows):
+            for j, window in enumerate(windows):
                 value_w = self.font_seg.measure(_taskbar_prefix(windows, window) + widest)
+                self._value_widths[i, j] = value_w
+                # Both Tk and the native text bounds include a one-pixel side bearing.
+                minimum_zone = max(minimum_zone, value_w + 1 if len(windows) == 1 else 2 * (value_w + 1) + 3)
                 # Unusual long reset periods still have to fit when the displayed hour changes.
                 stamp = _num(window.get("reset_at"))
                 days = int((stamp - now) / 86400) if stamp is not None and stamp > now else 0
@@ -2231,9 +2257,23 @@ class QuotaMeter:
                 needed = value_w + time_w + 6
                 if len(windows) == 1:
                     needed = math.ceil((needed - 3) / 2)
-                self.seg_w = max(self.seg_w, needed)
-        self.bars_zone = 2 * self.seg_w + 3
-        self.width = 5 + self.label_w + 4 + self.bars_zone + 3
+                natural_slot = max(natural_slot, needed)
+        fixed = 5 + self.label_w + 4 + 3
+        self.auto_width = fixed + 2 * natural_slot + 3
+        self.min_width = max(120, fixed + minimum_zone)
+        self.max_width = max(self.min_width, min(2048, round(460 * getattr(self, "_meter_scale", 1))))
+        target = _meter_width(self.cfg.get("meter_width"))
+        self._preferred_width = max(self.min_width, min(target, self.max_width)) if target else self.auto_width
+        self._fit_width(self._preferred_width)
+
+    def _fit_width(self, width):
+        # The tray can grow temporarily. Never persist this constraint as a user preference.
+        if self._last_layout is not None and self.width == width:
+            return
+        self._last_layout = None
+        self.width = width
+        self.bars_zone = max(3, width - (5 + self.label_w + 4 + 3))
+        self.seg_w = (self.bars_zone - 3) // 2
 
     def _apply_font_size(self):
         """Fit the data and its progress line to the taskbar height, up to the selected font size."""
@@ -2242,6 +2282,7 @@ class QuotaMeter:
                self.cfg.get("data_font_size", 8), float(self.root.tk.call("tk", "scaling")))
         if key == self._font_layout_key:
             return False
+        self._meter_scale = round(key[-1] * 72 / 96, 2)
         row_h = self.tb_h / count
         for size in range(int(self.cfg["font_size"]), 5, -1):
             if self.font.cget("size") != size:
@@ -2303,11 +2344,11 @@ class QuotaMeter:
             center = (position + 0.5) * row_h
             if provider == "kimi":
                 blocked = month_empty or any(w["tag"] != "月" and w["used_percent"] >= 100 for w in windows)
-                self.canvas.itemconfig(label_item, fill=palette["critical"] if blocked and not error else self.muted_color)
+                self.canvas.itemconfig(label_item, text="kimi*" if error else "kimi",
+                                       fill=palette["critical"] if blocked and not error else self.muted_color)
             self.canvas.coords(label_item, 5, center)
             self.canvas.coords(main_item, zone_x, center)
             self.canvas.itemconfig(main_item, state="hidden" if windows else "normal")
-            slot_w = self.bars_zone if len(windows) == 1 else self.seg_w
             y_text = center - bar_h / 2 - 0.5
             self.canvas.itemconfig(stale_item, state="hidden")
             bottom = round((position + 1) * row_h)
@@ -2328,14 +2369,21 @@ class QuotaMeter:
                 ink = self.muted_color if muted else self._remain_color(rem, i, palette)
                 value_ink = ink if muted or rem <= 25 else self.fg
                 left = zone_x + (self.seg_w + 3) * j
-                right = left + slot_w
+                right = zone_x + self.bars_zone if j == len(windows) - 1 else left + self.seg_w
+                slot_w = right - left
                 self.canvas.coords(pct, left, y_text)
                 value_text = _taskbar_prefix(windows, window) + format_percent(value)
-                self.canvas.itemconfig(pct, text=value_text, state="normal", fill=value_ink)
+                fits = slot_w >= self._value_widths[i, j] + 1
+                self.canvas.itemconfig(pct, text=value_text, state="normal" if fits else "hidden", fill=value_ink)
                 timing = quota_timing(provider, window, mode, bool(error), now)[0]
                 show_limit = blocked_by_month and j == len(windows)-1 and not any(w["tag"] == "月" for w in windows)
                 if show_limit:
                     timing = "月已尽"
+                if self.width < self.auto_width:
+                    space = slot_w - self._value_widths[i, j] - 5
+                    timing = _fit_timer(timing, self.seg_resets[i][j], now, space, self.font_cd)
+                    if show_limit:
+                        self.canvas.itemconfig(label_item, text="kimi" if timing else "kimi!")
                 if error and len(windows) == 1:
                     hint_x = left + self.font_seg.measure(value_text) + 5
                     if hint_x + self.font_top.measure("上次") + 5 <= right - self.font_cd.measure(timing):
@@ -2344,7 +2392,7 @@ class QuotaMeter:
                 self.canvas.coords(timer, right, y_text)
                 self.canvas.itemconfig(timer, text=timing, state="normal" if timing else "hidden",
                                        fill=palette["critical"] if show_limit else self.muted_color)
-                fill_w = max(2, round(slot_w * value / 100)) if value else 0
+                fill_w = min(slot_w, max(2, round(slot_w * value / 100))) if value else 0
                 self.canvas.coords(track, left, bottom - bar_h, right, bottom)
                 self.canvas.coords(bar, left, bottom - bar_h, left + fill_w, bottom)
                 self.canvas.itemconfig(bar, fill=ink)
@@ -2363,6 +2411,22 @@ class QuotaMeter:
     def _chip_color(self):
         """垫层色：任务栏色混入少量文字色，近似透明但整块可点击。"""
         return _blend(self.bg, self.fg, 0.09)
+
+
+def _preview_quota(provider, data, now):
+    """Use only the period labels of the current layout. All readings and clocks are examples."""
+    examples = {"codex": (("w",), (18, 34)), "kimi": (("5h", "月"), (4.25, 14.5)),
+                "zcode": (("5h", "w"), (21, 37))}
+    fallback, readings = examples[provider]
+    tags = [window["tag"] for window in _taskbar_windows(provider, data)] or fallback
+    windows = []
+    for tag, used in zip(tags, readings):
+        delay = {"5h": 16500, "月": 435700, "w": 267000}.get(tag, 3600)
+        reset = None if provider == "zcode" and tag == "5h" else now + delay
+        windows.append({"tag": tag, "used_percent": used, "reset_at": reset})
+    if provider == "codex":
+        return {"rate_limit": dict(zip(("primary_window", "secondary_window"), windows))}
+    return {"windows": windows}
 
 
 class MeterPreview(QuotaMeter):
@@ -2385,12 +2449,9 @@ class MeterPreview(QuotaMeter):
         self._init_meter()
         self.error = self.kimi_error = self.zcode_error = None
         now = time.time()
-        self.data = {"rate_limit": {"primary_window": {
-            "used_percent": 18, "limit_window_seconds": 604800, "reset_at": now + 267000}}}
-        self.kimi_data = {"windows": [{"tag": "5h", "used_percent": 4.25, "reset_at": now + 16500}],
-                          "used_ratio": .145, "reset_at": now + 435700}
-        self.zcode_data = {"windows": [{"tag": "5h", "used_percent": 21},
-                                       {"tag": "w", "used_percent": 37, "reset_at": now + 374700}]}
+        self.data = _preview_quota("codex", app.data, now)
+        self.kimi_data = _preview_quota("kimi", app.kimi_data, now)
+        self.zcode_data = _preview_quota("zcode", app.zcode_data, now)
         self.tray = tk.Label(self.strip, text="12:00", bg=self.bg, fg=self.fg, padx=8)
         self.tray.place(relx=1, rely=0.5, anchor="e")
         self.strip.bind("<Configure>", self._position)
@@ -2415,7 +2476,8 @@ class MeterPreview(QuotaMeter):
         self.canvas.place(x=visible_x, rely=0.5, anchor="w", width=self.width, height=self.tb_h)
         size = self.font_seg.cget("size")
         note = " · 间距超出预览" if visible_x != x else ""
-        self.caption.configure(text=f"示例数据 · 实际 {size} pt{note}")
+        narrow = " · 右键看时间" if self.width < self.auto_width else ""
+        self.caption.configure(text=f"示例 · {size} pt · {self.width} 像素{narrow}{note}")
 
 
 class TokenDuck(QuotaMeter):
@@ -2916,8 +2978,15 @@ class TokenDuck(QuotaMeter):
                     notes.append(CODEX_BILLING_ACTION)
             if provider == "kimi" and not error and kimi_month_exhausted(data, now):
                 notes.append("订阅月额度已用尽 · 加油包另计")
-                if len(windows) > 2:
-                    notes.extend(row["label"] + " · " + row["reset"] for row in rows if row["tag"] != "月")
+            compact = getattr(self, "width", 0) < getattr(self, "auto_width", 0)
+            squeezed = getattr(self, "width", 0) < getattr(self, "min_width", 0)
+            if squeezed and provider != "zcode":
+                notes.extend(f'{row["label"]} · {kind} {format_percent(row["display_percent"])} · {row["reset"]}'
+                             for row in rows if row["tag"] != "月")
+            elif compact or (provider == "kimi" and not error and len(windows) > 2 and kimi_month_exhausted(data, now)):
+                notes.extend(row["label"] + " · " + row["reset"] for row in rows
+                             if row["tag"] != "月" and row["reset"] != "重置时间暂未提供"
+                             and not (provider == "zcode" and "滚动恢复" in row["reset"]))
             code_ratio = _num(data.get("code_used_ratio")) if provider == "kimi" else None
             if code_ratio is not None and code_ratio > 0:
                 # 这是消耗来源占比，不是可独立取补数的 Kimi Code 额度。
@@ -2995,6 +3064,9 @@ class TokenDuck(QuotaMeter):
             if self._apply_font_size() and hasattr(self, "seg_windows"):
                 self._measure_rows()
             right_edge = self._tray_edge(user32, shell, rect)
+            space = max(1, right_edge - rect.left)
+            if hasattr(self, "_preferred_width"):
+                self._fit_width(min(self._preferred_width, space))
             self.screen_x = max(rect.left, right_edge - self.width - max(0, int(self.cfg["offset_x"])))
             self.screen_y = rect.top
             geometry = (self.width, self.tb_h, self.screen_x, rect.top)
@@ -3601,10 +3673,10 @@ class TokenDuck(QuotaMeter):
         panel.columnconfigure(1, weight=1)
         ttk.Label(panel, text="任务栏预览", font=("Microsoft YaHei UI", 11, "bold")).grid(
             row=0, column=0, sticky="w")
-        caption = ttk.Label(panel, anchor="e", width=30)
+        caption = ttk.Label(panel, anchor="e", width=43)
         caption.grid(row=0, column=1, sticky="e")
         preview = self._settings_preview = MeterPreview(panel, self, caption)
-        preview.strip.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(7, 12))
+        preview.strip.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(7, 6))
 
         enabled = enabled_providers(self.cfg)
         switches = {p: tk.BooleanVar(window, value=p in enabled) for p in PROVIDERS}
@@ -3621,13 +3693,12 @@ class TokenDuck(QuotaMeter):
             for provider, button in self._settings_providers.items():
                 button.state(["disabled"] if active == [provider] else ["!disabled"])
             preview.update(enabled_providers=active)
+            sync_width()
 
         for provider, title in zip(PROVIDERS, ("Codex", "Kimi", "GLM")):
             button = ttk.Checkbutton(platforms, text=title, variable=switches[provider], command=select_providers)
             button.pack(side="left", padx=(9, 0))
             self._settings_providers[provider] = button
-        select_providers()
-
         mode = tk.StringVar(window, value=self.quota_display())
         ttk.Label(panel, text="额度显示").grid(row=3, column=0, sticky="w")
         choices = ttk.Frame(panel)
@@ -3651,6 +3722,56 @@ class TokenDuck(QuotaMeter):
 
         values = self._settings_fields = {}
         traces = []
+        width_panel = ttk.Frame(panel)
+        width_panel.grid(row=7, column=0, columnspan=2, sticky="ew", pady=4)
+        width_panel.columnconfigure(1, weight=1)
+        ttk.Label(width_panel, text="显示宽度").grid(row=0, column=0, sticky="w")
+        automatic = tk.BooleanVar(window, value=not self.cfg.get("meter_width"))
+        slider_value = tk.DoubleVar(window)
+        pixels = values["meter_width"] = tk.StringVar(window)
+        syncing_width = False
+
+        def sync_width():
+            nonlocal syncing_width
+            syncing_width = True
+            try:
+                for widget in (slider, width_entry):
+                    widget.configure(from_=preview.min_width, to=preview.max_width)
+                slider_value.set(preview.width)
+                pixels.set(str(preview.width))
+            finally:
+                syncing_width = False
+
+        def move_width(value):
+            if not syncing_width:
+                pixels.set(str(round(float(value))))
+
+        def edit_width(*_):
+            if syncing_width:
+                return
+            automatic.set(False)
+            try:
+                width = int(pixels.get())
+            except ValueError:
+                return
+            if preview.min_width <= width <= preview.max_width:
+                slider_value.set(width)
+                preview.update(meter_width=width)
+
+        def toggle_width():
+            preview.update(meter_width=0 if automatic.get() else preview.width)
+            sync_width()
+
+        slider = self._width_slider = ttk.Scale(width_panel, orient="horizontal", variable=slider_value,
+                                               command=move_width)
+        slider.grid(row=0, column=1, sticky="ew", padx=(16, 9))
+        width_entry = self._width_entry = ttk.Spinbox(width_panel, width=6, textvariable=pixels, justify="center")
+        width_entry.grid(row=0, column=2)
+        ttk.Label(width_panel, text="像素").grid(row=0, column=3, padx=(5, 12))
+        self._width_auto = ttk.Checkbutton(width_panel, text="自动", variable=automatic, command=toggle_width)
+        self._width_auto.grid(row=0, column=4)
+        traces.append((pixels, pixels.trace_add("write", edit_width)))
+        select_providers()
         fields = (("data_font_size", "额度字号", "pt", 6, 14),
                   ("offset_x", "与托盘的间距", "像素", 0, 10000),
                   ("interval_minutes", "自动刷新间隔", "分钟", 1, 1440))
@@ -3662,8 +3783,10 @@ class TokenDuck(QuotaMeter):
                 return
             if lo <= value <= hi:
                 preview.update(**{key: value})
+                if key == "data_font_size":
+                    sync_width()
 
-        for row, (key, label, unit, lo, hi) in enumerate(fields, 7):
+        for row, (key, label, unit, lo, hi) in enumerate(fields, 8):
             ttk.Label(panel, text=label).grid(row=row, column=0, sticky="w", pady=4)
             box = ttk.Frame(panel)
             box.grid(row=row, column=1, sticky="e")
@@ -3676,7 +3799,7 @@ class TokenDuck(QuotaMeter):
                 traces.append((variable, token))
 
         options = ttk.Frame(panel)
-        options.grid(row=10, column=0, columnspan=2, sticky="ew", pady=(6, 7))
+        options.grid(row=11, column=0, columnspan=2, sticky="ew", pady=(6, 7))
         self._settings_options = {}
         flags = {}
         for key, label in (("smart_refresh", "智能刷新（按余量调整间隔）"),
@@ -3685,7 +3808,6 @@ class TokenDuck(QuotaMeter):
             button = ttk.Checkbutton(options, text=label, variable=flags[key])
             button.pack(side="left" if key == "smart_refresh" else "right")
             self._settings_options[key] = button
-        ttk.Separator(panel).grid(row=11, column=0, columnspan=2, sticky="ew")
         network = tk.StringVar(window, value=self.cfg["network_mode"])
         address = tk.StringVar(window, value=self.cfg["proxy_address"])
         ttk.Label(panel, text="网络连接").grid(row=12, column=0, sticky="w", pady=(9, 4))
@@ -3719,6 +3841,20 @@ class TokenDuck(QuotaMeter):
             settings = dict(self.cfg, quota_display=mode.get(), palette=picker.scheme.get(),
                             enabled_providers=selected(), **{k: v.get() for k, v in flags.items()},
                             custom_colors=list(picker.custom), network_mode=network.get())
+            settings["meter_width"] = 0
+            if not automatic.get():
+                try:
+                    width = int(pixels.get())
+                    if not preview.min_width <= width <= preview.max_width:
+                        raise ValueError()
+                except ValueError:
+                    messagebox.showinfo("请检查宽度", f"请填写 {preview.min_width} 至 {preview.max_width} 之间的整数，或勾选自动。",
+                                        parent=window)
+                    width_entry.focus_set()
+                    return
+                # Saving unrelated controls must not replace a preference temporarily
+                # constrained by the current font, DPI or quota labels.
+                settings["meter_width"] = preview.cfg["meter_width"] or width
             if network.get() == "custom":
                 try:
                     settings["proxy_address"] = proxy_address(address.get())
@@ -3749,6 +3885,7 @@ class TokenDuck(QuotaMeter):
                 for variable, token in traces:
                     variable.trace_remove("write", token)
                 self._settings_fields = {}
+                self._width_auto = self._width_slider = self._width_entry = None
                 self._settings_providers = self._settings_options = {}
                 self._settings_preview = None
 
@@ -4107,6 +4244,13 @@ def self_check():
                 and bar.cfg["palette"] == "classic" and bar.cfg["data_font_size"] != 14)
             report["large_font_keeps_progress"] = all(
                 preview.canvas.coords(row[0][0])[2] > 0 for row in preview.bars)
+            width = preview.min_width + 1
+            bar._width_slider.set(width)
+            report["adjustable_width_preview"] = (preview.width == width and bar.cfg["meter_width"] == 0
+                                                  and not bar._width_auto.instate(["selected"]))
+            bar._width_auto.invoke()
+            report["automatic_width_restored"] = (preview.width == preview.auto_width
+                                                  and preview.cfg["meter_width"] == 0)
             bar._settings_providers["codex"].invoke()
             bar._settings_providers["kimi"].invoke()
             report["provider_selection_isolated"] = (

@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.8.1 — 2026-12-29
+
+- Adjust the taskbar meter width using a slider or pixel entry with live preview. Automatic sizing remains the default. Narrow layouts preserve percentages and provide detailed reset times in the right-click menu.
+- Match preview columns to available quota periods and cap the meter at the tray boundary. Restore the preferred width when space returns.
+
 ## 0.8.0 — 2026-12-28
 
 - Choose one to three providers for the taskbar and menu. All three are enabled by default. Disabling a provider stops quota checks and keeps its login. The widget now handles taskbar rebuilds more reliably and prevents negative tray spacing.

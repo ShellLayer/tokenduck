@@ -67,6 +67,24 @@ def main():
             assert u.GetAncestor(canvas.hwnd, 1) == shell
         assert all(pixel == expected for pixel in pixels), (pixels, expected)
         assert u.GetForegroundWindow() == foreground
+        # Change both native layers together, retaining the same taskbar child and right edge.
+        original = canvas.hwnd, canvas._input_hwnd
+        widths = (bar.min_width, bar.min_width+1, bar.auto_width+53, 0)
+        for width in widths * 5:
+            bar.cfg["meter_width"] = width
+            bar.render()
+            u.UpdateWindow(canvas.hwnd)
+            ctypes.WinDLL("dwmapi").DwmFlush()
+            rect = W.RECT()
+            assert (canvas.hwnd, canvas._input_hwnd) == original
+            assert u.GetWindowRect(canvas._input_hwnd, ctypes.byref(rect))
+            assert (rect.left, rect.top, rect.right, rect.bottom) == canvas.screen_rect()
+            assert (rect.right, rect.bottom, rect.top) == (right, bottom, top)
+            assert rect.right - rect.left == (width or bar.auto_width)
+            xl, yt, xr, yb = canvas.coords(item)
+            center = rect.left + int((xl + xr)//2), rect.top + int((yt + yb)//2)
+            assert pixel(center) == colorref(canvas.itemcget(item, "fill"))
+        assert u.GetForegroundWindow() == foreground
         with patch.object(u, "InvalidateRect", wraps=u.InvalidateRect) as invalidate:
             for _ in range(30):
                 bar.anchor()
@@ -102,6 +120,7 @@ def main():
         Path("build").mkdir(exist_ok=True)
         canvas.save_render("build/native-meter-validation.png")
         print(json.dumps({"native_taskbar_child": True, "parent_raises_without_occlusion": len(pixels),
+                          "resizes_without_child_replacement": len(widths)*5,
                           "unchanged_ticks_without_repaint": 30,
                           "error_recovery_without_geometry_changes": 10,
                           "fixed_width_on_fractional_transitions": True,

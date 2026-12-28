@@ -25,14 +25,20 @@ def main():
     started = time.monotonic()
 
     def update(index):
+        bar.cfg["meter_width"] = (0, 181, 327, 460, 120)[(index // 10) % 5]
         bar.data = {"rate_limit": {"primary_window": {"used_percent": index % 100, "limit_window_seconds": 18000}}}
         bar.kimi_data = {"windows": [{"tag": "5h", "used_percent": (index+20) % 100}]}
         bar.zcode_data = {"windows": [{"tag": "5h", "used_percent": (index+40) % 100}]}
         if index % 80 == 0:
             bar.show_display_settings(hidden=True)
+            before = bar.canvas.screen_rect()
             bar._settings_mode_buttons["used" if index % 160 else "remaining"].invoke()
             # A pending resize can run after the caption has been destroyed.
             preview = bar._settings_preview
+            for width in (preview.max_width, preview.min_width, preview.min_width + 1):
+                bar._width_slider.set(width)
+                assert preview.width == width
+            assert bar.canvas.screen_rect() == before
             preview.caption.destroy()
             preview.strip.event_generate("<Configure>", width=400, height=60)
             preview._position()
@@ -72,6 +78,7 @@ def main():
         assert not errors, errors[:3]
         assert bar.root.winfo_exists() and bar.canvas.hwnd
         print(json.dumps({"queued_updates": count[0], "native_child_recreations": recreated[0],
+                          "width_batches": target//10, "isolated_slider_changes": 3*(target//80),
                           "dialog_cycles": target//80, "worker_gc": True, "callback_errors": len(errors),
                           "quota_requests": 0, "screen_capture_used": False}))
     finally:
