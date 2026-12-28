@@ -15,6 +15,41 @@ def poll_seconds(minutes, smart, remaining):
     return base
 
 
+class ResetWatch:
+    """Track observed reset boundaries for one provider, only in memory."""
+
+    # Wait after each successful but still expired response. Do not catch up missed
+    # attempts after sleep or a slow request, or keep polling a stuck API forever.
+    _delays = (5, 10, 15, 30, 30)
+    _max_age = 120
+
+    def __init__(self):
+        self._pending = {}
+
+    def observe(self, boundaries, now):
+        pending = {}
+        for key in boundaries:
+            _, stamp = key
+            if stamp > now:
+                pending[key] = (0, stamp)
+            elif key in self._pending and now < stamp + self._max_age:
+                attempt, due = self._pending[key]
+                if now < due:
+                    # A manual check or another window's reset need not move this timer.
+                    pending[key] = (attempt, due)
+                elif attempt < len(self._delays):
+                    due = now + self._delays[attempt]
+                    if due <= stamp + self._max_age:
+                        pending[key] = (attempt + 1, due)
+        self._pending = pending
+        return self.deadline(now)
+
+    def deadline(self, now):
+        # The original reset is always worth checking once. Only extra reads expire.
+        return min((due for (_, stamp), (step, due) in self._pending.items()
+                    if not step or now <= stamp + self._max_age), default=None)
+
+
 class _NotifyIconData(ctypes.Structure):
     _fields_ = [("cbSize", W.DWORD), ("hWnd", W.HWND), ("uID", W.UINT),
                 ("uFlags", W.UINT), ("uCallbackMessage", W.UINT), ("hIcon", W.HICON),

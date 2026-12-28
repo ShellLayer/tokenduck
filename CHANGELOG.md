@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.9.0 — 2026-12-29
+
+- Use Windows UI Automation to find gaps between taskbar buttons. The meter moves or narrows when crowded and gives up its click area when no gap remains. It returns automatically as space opens up.
+- Check each cached reading against its current account or credential source before displaying it at startup. Older caches without a matching protected record stay hidden until a fresh reading arrives.
+- If a provider still reports the same expired quota window after a scheduled reset, retry up to five times within two minutes. Stop on a new period, connection change or error.
+
 ## 0.8.1 — 2026-12-29
 
 - Adjust the taskbar meter width using a slider or pixel entry with live preview. Automatic sizing remains the default. Narrow layouts preserve percentages and provide detailed reset times in the right-click menu.

@@ -61,6 +61,20 @@ class NativeCanvasTests(unittest.TestCase):
         self.canvas.set_geometry(220, 48, 1200, 1032)
         self.u.SetWindowPos.assert_called_once()
 
+    def test_failed_move_does_not_reactivate_a_stale_click_target(self):
+        self.canvas.hidden = False
+        self.canvas.set_geometry(220, 48, 1200, 1032)
+        self.u.SetWindowPos.return_value = False
+        self.canvas.set_geometry(190, 48, 1230, 1032)
+        self.canvas.park(False)
+        self.assertTrue(self.canvas._parked)
+        self.assertEqual(self.u.SetLayeredWindowAttributes.call_args.args[2], 0)
+        self.u.SetWindowPos.return_value = True
+        self.canvas.ensure_window(force=True)
+        self.canvas.park(False)
+        self.assertFalse(self.canvas._parked)
+        self.assertEqual(self.u.SetLayeredWindowAttributes.call_args.args[2], 255)
+
     def test_paint_snapshot_contains_gdi_fonts_and_never_calls_tcl(self):
         self.canvas.create_text(10, 8, text="85%", font=self.font(), anchor="w", fill="#ffffff")
         self.canvas.commit()

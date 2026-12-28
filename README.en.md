@@ -31,9 +31,11 @@ Two optional settings are off by default.
 - **智能刷新** (Smart refresh) uses each provider's lowest remaining subscription allowance. Above 50%, it waits at least five minutes, keeping longer intervals. With more than 0% and at most 20% remaining, it checks every minute. Otherwise it uses your configured interval.
 - **额度耗尽后恢复时提醒** (Recovery alerts) requests a silent Windows notification only when two consecutive fresh readings from the same source and quota windows confirm a change from exhausted to available. Windows may suppress it. A temporary notification area icon may appear for up to about 12 seconds.
 
-TokenDuck rechecks after wake or a known reset, respecting paused logins and server retry deadlines. Repeated manual refresh clicks within five seconds trigger only one check.
+TokenDuck rechecks after wake or a known reset. If a successful read still reports the same expired window, it can check again up to five times within two minutes of the reset. Login pauses and server retry deadlines take precedence. Repeated manual refresh clicks within five seconds trigger only one check.
 
-The default is **remaining** allowance. Choose **剩余额度** (remaining) or **已用额度** (used) in **显示与刷新设置…**. Percentages, bar fill and convertible counts change together. Unused Kimi windows show `100%` remaining or `0%` used. Failed refreshes mute the last reading and add `*`.
+The default is **remaining** allowance. Choose **剩余额度** (remaining) or **已用额度** (used) in **显示与刷新设置…**. Percentages, bar fill and convertible counts change together. Unused Kimi windows show `100%` remaining or `0%` used. A muted reading marked `*` is the last known value.
+
+At startup, TokenDuck verifies each cached reading against the local account and workspace or credential source. If these differ or cannot be verified, the meter waits for fresh data. This also applies to older caches without a protected ownership record. Windows DPAPI protects that record. The quota figures themselves remain readable on disk.
 
 The account window distinguishes temporary failures, rate limiting and connections that need authentication. After a login rejection, automatic checks pause for that provider. TokenDuck retries when it detects a change to local login files. You can also choose **验证连接** to verify manually. Use **连接方式** (connection methods) to manage sign-in and keys.
 
@@ -41,7 +43,9 @@ The classic palette uses Codex green, Kimi blue and GLM purple, as shown above. 
 
 The standard two columns show 5-hour and weekly quotas. Single windows and other combinations show the reported period when available. A red percentage remains visible when a bar runs empty. Tiny readings that would round to zero show as `<0.01%`, with `>99.99%` in the opposite mode. Display settings preview the shared layout with sample readings at the current taskbar height.
 
-Adjust **显示宽度** with the slider or a pixel value. Select **自动** to restore automatic sizing. Narrow layouts keep percentages and shorten or omit countdowns. Right-click for the detailed times.
+Adjust **显示宽度** with the slider or a pixel value. Select **自动** to restore automatic sizing. Narrow layouts prioritize percentages and shorten or omit countdowns. Right-click for detailed readings and times.
+
+TokenDuck uses Windows UI Automation to measure taskbar controls in the background. It moves or narrows to avoid measured buttons and waits for two matching measurements before expanding back to the preferred layout. With no free gap it temporarily releases the display and click area. The meter returns when space opens up. If measurement fails, it reuses the last valid button positions for the same taskbar or falls back to the tray boundary.
 
 Whole percentages appear as `80%`, fractional percentages as `85.50%`. GLM uses counts to calculate percentages when available. If the reported integer counts add up to exactly one credit below the total, TokenDuck keeps the reported balance and displays total minus remaining as used, marked **折算** (derived). The cache retains the original counts.
 

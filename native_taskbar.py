@@ -156,6 +156,7 @@ class TaskbarCanvas:
         self._snapshot, self._events = (), deque()
         self._geometry = None
         self._placement_pending = False
+        self._parked = False
         self._width = self._height = 1
         self._next_host_check = 0
         self._class_name = "TokenDuckMeter_%d_%x" % (os.getpid(), id(self))
@@ -264,6 +265,8 @@ class TaskbarCanvas:
         if self._owned_window() and shell and self.u.GetAncestor(self.hwnd, 1) == shell and input_ready:
             if self._placement_pending:
                 self._placement_pending = not self._place()
+                if self._placement_pending:
+                    self.park(True)
             return False
         self._destroy_children()
         if not shell:
@@ -302,14 +305,23 @@ class TaskbarCanvas:
         self._events.append(("<<HostReady>>", 0, 0))
         return True
 
+    def park(self, parked):
+        """Release the hit area without recreating either child when there is no gap."""
+        if not parked and self._placement_pending:
+            return
+        if self._parked != parked:
+            self._parked = parked
+            self._set_opacity()
+
     def _set_opacity(self):
+        invisible = self.hidden or self._parked
         if self._input_hwnd and self._owned_window(self._input_hwnd):
             # Alpha 1 retains a generous input target while blending the sampled
             # taskbar color below visible contrast; alpha 0 would pass clicks through.
-            self.u.SetLayeredWindowAttributes(self._input_hwnd, 0, 0 if self.hidden else 1, 2)
+            self.u.SetLayeredWindowAttributes(self._input_hwnd, 0, 0 if invisible else 1, 2)
         if self._owned_window():
             flags = 3 if self.transparent else 2
-            self.u.SetLayeredWindowAttributes(self.hwnd, colorref(self.bg), 0 if self.hidden else 255, flags)
+            self.u.SetLayeredWindowAttributes(self.hwnd, colorref(self.bg), 0 if invisible else 255, flags)
 
     def _place(self):
         width, height, x, y = self._geometry
