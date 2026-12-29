@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.11.0 — 2026-12-30
+
+- Choose compact, color-coded or filled progress bars with a live preview, or let the available row height select a style. Four-row line styles now leave a bottom margin and use a two-pixel bar at 48 px.
+- Add a vivid palette with an orange Antigravity bar and contrasting low-quota alerts.
+- Remove period prefixes from the taskbar and its width calculation. The right-click menu identifies the quota windows. Switching styles keeps the same minimum width and does not reset polling or account state.
+- Keep stale-reading hints above filled bars and adjust text contrast across filled and empty regions.
+
 ## 0.10.0 — 2026-12-30
 
 - Add optional Antigravity support through the Google-signed Windows CLI and its documented `agy usage --json` command. The taskbar shows Gemini limits, with additional Claude/GPT limits in the right-click menu when available.

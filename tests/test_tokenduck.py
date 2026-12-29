@@ -257,6 +257,7 @@ def bare_bar():
     bar.seg_texts = [[f"pct{i}-{j}" for j in range(2)] for i in rows]
     bar.seg_timers = [[f"cd{i}-{j}" for j in range(2)] for i in rows]
     bar.fg, bar.muted_color = "#ffffff", "#888888"
+    bar.bg, bar.track_color = "#1c1c1c", "#373737"
     bar._safe_lift = lambda: None
     bar._interaction_active = lambda: False
     bar._post_ui = lambda callback: bar.root.after(0, callback)
@@ -313,7 +314,7 @@ class DisplayTests(unittest.TestCase):
         bar.kimi_data = {"windows": [{"tag": "5h", "used_percent": 25}]}
         with patch.object(app.ctypes, "windll", type("DLL", (), {"user32": User32()})()):
             bar.render()
-        self.assertEqual(bar.canvas.items["pct1-0"]["text"], "5h 25%")
+        self.assertEqual(bar.canvas.items["pct1-0"]["text"], "25%")
         self.assertEqual(bar.canvas.items["label1"]["text"], "kimi")
         x0, _, x1, _ = bar.canvas.items["bg1-0"]["coords"]
         fx0, _, fx1, _ = bar.canvas.items["fg1-0"]["coords"]
@@ -336,7 +337,7 @@ class DisplayTests(unittest.TestCase):
         bar.kimi_data = {"windows": [{"tag": "5h", "used_percent": 98}]}
         with patch.object(app.ctypes, "windll", type("DLL", (), {"user32": User32()})()):
             bar.render()
-        self.assertEqual(bar.canvas.items["pct1-0"]["text"], "5h 98%")
+        self.assertEqual(bar.canvas.items["pct1-0"]["text"], "98%")
         self.assertEqual(bar.canvas.items["fg1-0"]["fill"], app._quota_palette("#1c1c1c")["critical"])
 
     def test_full_quota_actually_renders_as_100_percent(self):

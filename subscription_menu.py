@@ -130,6 +130,15 @@ def _menu_label(text):
     return text
 
 
+def _period_name(tag):
+    if tag in ("w", "月"):
+        return "周" if tag == "w" else "月"
+    if tag and tag[-1] in "dhms" and tag[:-1].isdigit():
+        unit = {"d": "天", "h": "小时", "m": "分钟", "s": "秒"}[tag[-1]]
+        return f"{tag[:-1]} {unit}"
+    return ""
+
+
 def subscription_menu_rows(sections):
     """Return (text, heading) rows and separators, without any login fields."""
     rows = []
@@ -141,14 +150,13 @@ def subscription_menu_rows(sections):
         title = "GLM / ZCode" if provider == "zcode" else section["title"]
         kind = "已用" if section.get("display_mode") == "used" else "剩余"
         suffix = plan or ("已连接" if windows else "等待获取")
-        if provider == "codex" and len(windows) == 1:
-            tag = windows[0]["tag"]
-            period = {"w": "周额度", "5h": "5 小时额度"}.get(tag)
-            if not period and tag and tag[-1] in "dhms" and tag[:-1].isdigit():
-                unit = {"d": "天", "h": "小时", "m": "分钟", "s": "秒"}[tag[-1]]
-                period = f"{tag[:-1]} {unit}额度"
-            if period:
-                suffix = " · ".join(filter(None, (plan, period)))
+        periods = [_period_name(t) for t in section.get("periods", ())]
+        if provider in ("codex", "kimi") and periods:
+            if len(periods) == 1 and periods[0]:
+                suffix = " · ".join(filter(None, (plan, periods[0] + "额度")))
+            elif len(periods) == 2 and any(periods):
+                columns = f"左 {periods[0] or '未知'} / 右 {periods[1] or '未知'}"
+                suffix = " · ".join(filter(None, (plan, columns)))
         if provider == "zcode" and windows and not months:
             suffix = " · ".join(filter(None, (plan, kind)))
         if section.get("error"):

@@ -17,6 +17,7 @@ Antigravity：仅在启用时调用 Google 签名的 agy usage --json。
 import base64
 import copy
 import ctypes
+from contextlib import nullcontext
 import faulthandler
 import getpass
 import glob
@@ -52,10 +53,11 @@ from network_route import QuotaProxyHandler, network_signature, proxy_address
 from quota_monitor import RecoveryNotice, ResetWatch, poll_seconds
 from quota_errors import (ISSUE_LABELS, QuotaAuthError, QuotaRateLimitError, TemporaryQuotaError,
                           issue_kind, quota_http_error, retry_after_seconds)
-from quota_colors import (PalettePicker, SCHEMES, blend as _blend, contrast_text_color as _contrast_text_color,
+from quota_colors import (PalettePicker, SCHEMES, TINT_STRENGTH, blend as _blend,
+                          contrast_text_color as _contrast_text_color, fill_text_color,
                           quota_palette as _quota_palette, valid_custom)
 
-APP_VERSION = "0.10.0"
+APP_VERSION = "0.11.0"
 RESOURCE_DIR = os.path.dirname(os.path.abspath(__file__))
 APP_DIR = os.path.dirname(sys.executable) if getattr(sys, "frozen", False) else RESOURCE_DIR
 # 敏感数据（登录令牌）统一放 %APPDATA%，避免桌面目录被 OneDrive 等网盘同步上云
@@ -82,6 +84,7 @@ CODEX_BILLING_URL = "https://chatgpt.com/#settings/Billing"
 CODEX_BILLING_ACTION = "订阅到期：查看 ChatGPT 账单…"
 
 DEFAULT_PROVIDERS = ("codex", "kimi", "zcode")
+METER_STYLES = {"auto": "自动", "compact": "C 紧凑", "accent": "D 彩色", "tint": "E 填充"}
 PROVIDERS = (*DEFAULT_PROVIDERS, "agy")
 
 
@@ -106,6 +109,7 @@ DEFAULT_CONFIG = {
     "data_font_size": 8,     # 常驻额度文字大小，按任务栏高度自动缩小
     "quota_display": "remaining",  # remaining=剩余，used=已用；统一百分比和进度条口径
     "palette": "classic",
+    "meter_style": "auto",
     "custom_colors": [],
     "text_color": "",        # 留空 = 跟随系统主题自动
     "background": "",        # 留空 = 透明背景；可填 "#202020" 等变为纯色卡片
@@ -250,6 +254,8 @@ def load_config():
     if not valid_custom(cfg.get("custom_colors")):
         cfg["custom_colors"] = []
     scheme = cfg.get("palette")
+    if not isinstance(cfg.get("meter_style"), str) or cfg["meter_style"] not in METER_STYLES:
+        cfg["meter_style"] = "auto"
     if not isinstance(scheme, str) or not (scheme in SCHEMES or scheme == "custom" and cfg["custom_colors"]):
         cfg["palette"] = "classic"
     cfg.pop("kimi_api_key", None)
@@ -1778,15 +1784,6 @@ def _taskbar_windows(provider, data):
     return [short, weekly] if short and weekly else windows[:2]
 
 
-def _taskbar_prefix(windows, window):
-    if len(windows) == 2 and windows[0]["tag"] == "5h" and windows[1]["tag"] == "w":
-        return ""
-    tag = window["tag"]
-    if not tag:
-        return ""
-    return ("周" if tag == "w" else str(tag)) + " "
-
-
 def _fmt_amount(n):
     """额度数值缩写显示：>=10000 用“万”。"""
     if n is None:
@@ -2225,18 +2222,7 @@ class QuotaMeter:
                 fill=self.chip_color, outline="")
         else:
             self.chip = None
-        # Each row has a provider label, an empty-state placeholder and a stale-reading hint.
-        self.row_items = []
-        for _ in PROVIDERS:
-            label = self.canvas.create_text(5, 0, anchor="w",
-                                            fill=self.muted_color,
-                                            font=self.font_top, text="")
-            main = self.canvas.create_text(5, 0, anchor="w",
-                                           fill=self.fg, font=self.font, text="")
-            stale = self.canvas.create_text(0, 0, anchor="w", fill=self.muted_color,
-                                            font=self.font_top, text="上次", state="hidden")
-            self.row_items.append((label, main, stale))
-        # 每窗口一个信息文字（%+倒计时，7pt 紧凑字）+ 对应矮条；后建的在 z 序上层
+        # Paint the tracks before ALL text, including the single-window stale hint.
         colors = self._provider_palette()["providers"]
         self.bars = []
         for color in colors:
@@ -2247,6 +2233,16 @@ class QuotaMeter:
                 fg = self.canvas.create_rectangle(0, 0, 0, 0, outline="", fill=color)
                 segs.append((bg, fg))
             self.bars.append(segs)
+        # Each row has a provider label, an empty-state placeholder and a stale-reading hint.
+        self.row_items = []
+        for provider in PROVIDERS:
+            label = self.canvas.create_text(5, 0, anchor="w",
+                                            fill=self.muted_color, font=self.font_top, text=provider)
+            main = self.canvas.create_text(5, 0, anchor="w",
+                                           fill=self.fg, font=self.font, text="")
+            stale = self.canvas.create_text(0, 0, anchor="w", fill=self.muted_color,
+                                            font=self.font_top, text="上次", state="hidden")
+            self.row_items.append((label, main, stale))
         self.seg_texts = []            # 每窗口的 "%数字" 文字
         self.seg_timers = []           # 每窗口的倒计时文字
         self.font_seg = tkfont.Font(family="Microsoft YaHei UI", size=self.cfg.get("data_font_size", 8),
@@ -2273,122 +2269,70 @@ class QuotaMeter:
         cfg = getattr(self, "cfg", DEFAULT_CONFIG)
         return _quota_palette(getattr(self, "bg", "#1c1c1c"), cfg.get("palette", "classic"), cfg.get("custom_colors", ()))
 
+    def _style(self, height):
+        choice = self.cfg.get("meter_style", "auto")
+        if choice != "auto":
+            return choice
+        room = height / len(enabled_providers(self.cfg)) / max(.5, getattr(self, "_meter_scale", 1))
+        return "compact" if room < 11.5 else "accent" if room < 19 else "tint"
+
+    def _label_color(self, provider, error, exhausted, palette, style):
+        if error:
+            return self.muted_color
+        if exhausted:
+            return palette["critical"]
+        if style == "accent":
+            return palette["labels"][PROVIDERS.index(provider)]
+        return self.fg
+
     def bar_rows(self):
-        """返回每个平台的 (label, main, reached, err, rem, reset_at)。
-        布局：标签 | 进度条 | main（各窗口余量带标签，与分段左右对应）| 倒计时。
-        main 形如 "5h99 w76"：左段=5h窗口，右段=周窗口，与条分段顺序一致。
-        reset_at = 最近一次重置时间（倒计时用）。"""
-
-        def fmt_row(windows):
-            """windows=[{tag, used_percent, reset_at}] → (文本, 最紧余量, 最早重置)。"""
-            parts, rems, resets = [], [], []
-            for w in windows:
-                pct = w.get("used_percent")
-                if not isinstance(pct, (int, float)):
-                    continue
-                parts.append(f'{w["tag"]}{quota_percent(pct, self.quota_display())}')
-                rems.append(100 - pct)
-                reset = _num(w.get("reset_at"))
-                if reset is not None and reset > 0:
-                    resets.append(reset)
-            if not parts:
-                return None, None, None
-            return (" ".join(parts), min(rems), min(resets) if resets else None)
-
-        rows = []
-        codex_main, codex_rem, codex_reset = "--", None, None
-        if self.data:
-            windows = _display_windows("codex", self.data)
-            m, r, t = fmt_row(windows)
-            if m:
-                codex_main, codex_rem, codex_reset = m, r, t
-        rows.append(("codex", codex_main, bool(self.data and
-                     (self.data.get("rate_limit") or {}).get("limit_reached")),
-                     self.error, codex_rem, codex_reset))
-
-        kimi_main, kimi_rem, kimi_reset = "--", None, None
-        kimi_windows = _display_windows("kimi", self.kimi_data)
-        if self.kimi_data:
-            m, r, t = fmt_row(kimi_windows)
-            if m:
-                kimi_main, kimi_rem, kimi_reset = m, r, t
-        kimi_reached = (any(w["used_percent"] >= 100 and w["tag"] != "月" for w in kimi_windows)
-                        or kimi_month_exhausted(self.kimi_data or {}))
-        rows.append(("kimi", kimi_main, kimi_reached,
-                     self.kimi_error, kimi_rem, kimi_reset))
-
-        zcode_main, zcode_rem, zcode_reset = "--", None, None
-        zcode_wins = _display_windows("zcode", self.zcode_data)
-        if self.zcode_data:
-            z = self.zcode_data
-            m, r, t = fmt_row(zcode_wins)
-            if m:
-                zcode_main, zcode_rem, zcode_reset = m, r, t
-            elif z.get("used_percent") is not None:
-                zcode_main, zcode_rem = "%s" % quota_percent(z["used_percent"], self.quota_display()), 100 - z["used_percent"]
-                zcode_reset = z.get("reset_at")
-        zcode_reached = any(w.get("used_percent", 0) >= 100 for w in zcode_wins)
-        rows.append(("zcode", zcode_main, zcode_reached,
-                     self.zcode_error, zcode_rem, zcode_reset))
-        agy = _display_windows("agy", self.agy_data)
-        main, remaining, reset = fmt_row(agy)
-        rows.append(("agy", main or "--", remaining is not None and remaining <= 0,
-                     self.agy_error, remaining, reset))
-        return rows
+        """Read each provider's data and error together, without wrapping Tk in a lock."""
+        with getattr(self, "_state_lock", nullcontext()):
+            return [(p, getattr(self, d), getattr(self, e)) for p, (d, e) in _ACCOUNT_FIELDS.items()]
 
     def _draw_meter(self):
         self._apply_font_size()
         enabled = enabled_providers(self.cfg)
-        palette = self._provider_palette()
-        for (label_item, main_item, _), row in zip(self.row_items, self.bar_rows()):
-            label, _, reached, error, _, _ = row
-            self.canvas.itemconfig(label_item, state="normal" if label in enabled else "hidden",
-                                   text=label + ("*" if error else ""),
-                                   fill=palette["critical"] if reached and not error else self.muted_color)
-            self.canvas.itemconfig(main_item, text="--", fill=self.muted_color if error else self.fg)
-
-        self.seg_windows = [_taskbar_windows(p, getattr(self, _ACCOUNT_FIELDS[p][0])) if p in enabled else []
-                            for p in PROVIDERS]
+        self._rows = self.bar_rows()
+        self.seg_windows = [_taskbar_windows(p, data) if p in enabled else [] for p, data, _ in self._rows]
         self.seg_resets = [[_num(w.get("reset_at")) for w in wins] or [None] for wins in self.seg_windows]
         self._measure_rows()
 
+    @staticmethod
+    def _percent_width(font):
+        digit = max("0123456789", key=font.measure)
+        pair = digit * 2
+        return max(font.measure(text) for text in ("100%", f"{pair}.{pair}%", "<0.01%", ">99.99%"))
+
     def _measure_columns(self, top, seg, cd, rows):
-        # Reserve the stale mark so that a refresh failure never shifts the columns.
+        # Reserve the stale mark and the widest percentage, independent of period labels.
         label_w = max(top.measure(p + "*") for p in PROVIDERS)
         timer_w = max(cd.measure(text) for text in ("23h59m", "31d23h", "待刷新", "月已尽", "<1m"))
-        # Reserve fixed space for the widest percentage even when today's reading is integral.
-        widest_digit = max("0123456789", key=seg.measure)
-        pair = widest_digit * 2
-        widest = max(("100%", f"{pair}.{pair}%", "<0.01%", ">99.99%"), key=seg.measure)
-        natural_slot = max(70, seg.measure(widest) + timer_w + 6)
-        minimum_zone = 0
-        widths = {}
+        value_w = self._percent_width(seg)
+        natural_slot = max(70, value_w + timer_w + 6)
         now = time.time()
-        for i, windows in enumerate(rows):
-            for j, window in enumerate(windows):
-                value_w = seg.measure(_taskbar_prefix(windows, window) + widest)
-                widths[i, j] = value_w
-                # Both Tk and the native text bounds include a one-pixel side bearing.
-                minimum_zone = max(minimum_zone, value_w + 1 if len(windows) == 1 else 2 * (value_w + 1) + 3)
-                # Unusual long reset periods still have to fit when the displayed hour changes.
+        for windows in rows:
+            for window in windows:
                 stamp = _num(window.get("reset_at"))
                 days = int((stamp - now) / 86400) if stamp is not None and stamp > now else 0
-                time_w = max(timer_w, cd.measure(f"{days}d23h")) if days >= 100 else timer_w
-                needed = value_w + time_w + 6
-                if len(windows) == 1:
-                    needed = math.ceil((needed - 3) / 2)
-                natural_slot = max(natural_slot, needed)
-        fixed = 5 + label_w + 4 + 3
-        return fixed + 2 * natural_slot + 3, max(120, fixed + minimum_zone), label_w, widths
+                if days >= 100:
+                    needed = value_w + cd.measure(f"{days}d23h") + 6
+                    natural_slot = max(natural_slot, needed if len(windows) == 2 else (needed - 2) // 2)
+        return label_w + 15 + 2 * natural_slot, label_w, value_w
 
     def _measure_rows(self):
         self._last_layout = None
-        self.auto_width, self.min_width, self.label_w, self._value_widths = self._measure_columns(
+        self.auto_width, self.label_w, self._value_width = self._measure_columns(
             self.font_top, self.font_seg, self.font_cd, self.seg_windows)
-        if len(enabled_providers(self.cfg)) == 4 and getattr(self, "_reference_fonts", None):
-            # Preserve exactly the three-provider width when the fourth row is added.
-            reference = self._measure_columns(*self._reference_fonts, self.seg_windows[:3])
-            self.auto_width = max(self.min_width, reference[0])
+        if getattr(self, "_use_reference", False):
+            # Preserve the natural width when adding a fourth row or selecting C.
+            rows = self.seg_windows[:3] if len(enabled_providers(self.cfg)) == 4 else self.seg_windows
+            self.auto_width = self._measure_columns(*self._reference_fonts, rows)[0]
+        # A manual width valid in C must also fit D/E, even after a single window
+        # expands into two. Reserve one pixel for the font bearing in each column.
+        slot = max(self._value_width, getattr(self, "_regular_value_width", 0)) + 1
+        self.min_width = max(120, self.label_w + 15 + 2 * slot)
+        self.auto_width = max(self.min_width, self.auto_width)
         self.max_width = max(self.min_width, min(2048, round(460 * getattr(self, "_meter_scale", 1))))
         target = _meter_width(self.cfg.get("meter_width"))
         self._preferred_width = max(self.min_width, min(target, self.max_width)) if target else self.auto_width
@@ -2408,7 +2352,7 @@ class QuotaMeter:
     def _apply_font_size(self):
         """Fit the data and its progress line to the taskbar height, up to the selected font size."""
         count = len(enabled_providers(self.cfg))
-        key = (self.tb_h, count, self.cfg["font_size"],
+        key = (self.tb_h, count, self.cfg["font_size"], self.cfg.get("meter_style", "auto"),
                self.cfg.get("data_font_size", 8), float(self.root.tk.call("tk", "scaling")))
         if key == self._font_layout_key:
             return False
@@ -2433,7 +2377,10 @@ class QuotaMeter:
             line_height = max(self.font_seg.metrics("linespace"), self.font_cd.metrics("linespace"))
             if self._bar_height(row_h, line_height) == 2:
                 break
-        if count == 4:
+        compact = self._style(self.tb_h) == "compact"
+        self._use_reference = count == 4 or compact
+        self._regular_value_width = 0
+        if self._use_reference:
             # The line box includes padding. Leave room for one independent progress
             # stroke per row, including on displays with non-integral scaling.
             fonts = (self.font_top, self.font_seg, self.font_cd)
@@ -2442,8 +2389,12 @@ class QuotaMeter:
             for ref, font in zip(self._reference_fonts, fonts):
                 ref.configure(size=font.cget("size"))
             for font in (*fonts, self.font):
-                while font.cget("size") > 6 and font.metrics("linespace") > self.tb_h // 4 + 2:
+                while font.cget("size") > 6 and font.metrics("linespace") > self.tb_h // count + 2:
                     font.configure(size=font.cget("size") - 1)
+            if compact:
+                self._regular_value_width = self._percent_width(self.font_seg)
+                for font in (self.font_seg, self.font_cd):
+                    font.configure(size=max(6, font.cget("size") - 1))
         self._font_layout_key = key
         return True
 
@@ -2462,9 +2413,10 @@ class QuotaMeter:
         clocks = tuple(fmt_countdown_short(stamp, now) if stamp and stamp > now else ""
                        for row in self.seg_resets for stamp in row)
         enabled = enabled_providers(self.cfg)
-        month_empty = ("kimi" in enabled and not self.kimi_error and
-                       kimi_month_exhausted(self.kimi_data or {}, now))
-        layout = (tb_h, clocks, enabled, month_empty)
+        month_empty = any(p == "kimi" and p in enabled and not error and kimi_month_exhausted(data, now)
+                          for p, data, error in self._rows)
+        style = self._style(tb_h)
+        layout = (tb_h, clocks, enabled, month_empty, style)
         if self._last_layout == layout:
             return
         if self.chip is not None and not self._bars_only:
@@ -2473,15 +2425,18 @@ class QuotaMeter:
             self.canvas.itemconfig(self.chip, state="hidden" if self._bars_only else "normal")
         row_h = tb_h / len(enabled)
         linespace = max(self.font_seg.metrics("linespace"), self.font_cd.metrics("linespace"))
-        bar_h = 1 if len(enabled) == 4 and row_h <= 16 else self._bar_height(row_h, linespace)
+        bar_h = 2 if row_h >= 12 else self._bar_height(row_h, linespace)
+        tinted = style == "tint"
+        track_color = _blend(self.bg, self.fg, .07) if tinted else getattr(self, "track_color", self.muted_color)
+        clock_color = _blend(self.fg, self.bg, .17) if tinted else self.muted_color
         zone_x = 0 if self._bars_only else 5 + self.label_w + 4
         mode = self.quota_display()
         palette = self._provider_palette()
-        for i, provider in enumerate(PROVIDERS):
-            error = getattr(self, _ACCOUNT_FIELDS[provider][1])
+        for i, (provider, data, error) in enumerate(self._rows):
             windows = self.seg_windows[i]
             label_item, main_item, stale_item = self.row_items[i]
             if provider not in enabled:
+                self.canvas.itemconfig(label_item, text=provider)
                 for item in (label_item, main_item, stale_item, *self.seg_texts[i], *self.seg_timers[i]):
                     self.canvas.itemconfig(item, state="hidden")
                 for pair in self.bars[i]:
@@ -2491,16 +2446,25 @@ class QuotaMeter:
             position = enabled.index(provider)
             self.canvas.itemconfig(label_item, state="hidden" if self._bars_only else "normal")
             center = (position + 0.5) * row_h
-            if provider == "kimi":
+            if provider == "codex":
+                blocked = bool(((data or {}).get("rate_limit") or {}).get("limit_reached"))
+            elif provider == "kimi":
                 blocked = month_empty or any(w["tag"] != "月" and w["used_percent"] >= 100 for w in windows)
-                self.canvas.itemconfig(label_item, text="kimi*" if error else "kimi",
-                                       fill=palette["critical"] if blocked and not error else self.muted_color)
+            else:
+                blocked = any(w["used_percent"] >= 100 for w in windows)
+            self.canvas.itemconfig(label_item, text=provider + ("*" if error else ""),
+                                   fill=self._label_color(provider, error, blocked, palette, style))
+            self.canvas.itemconfig(main_item, text="--", fill=self.muted_color if error else self.fg)
             self.canvas.coords(label_item, 5, center)
             self.canvas.coords(main_item, zone_x, center)
             self.canvas.itemconfig(main_item, state="hidden" if windows or self._bars_only else "normal")
-            y_text = center - bar_h / 2 - 0.5
+            y_text = center - .5 if tinted else center - bar_h / 2 - .5
+            if not tinted and row_h == 12 and linespace == 14:
+                # Align the glyphs above the strokes on a 48 px four-row taskbar.
+                y_text = center - 2
             self.canvas.itemconfig(stale_item, state="hidden")
-            bottom = round((position + 1) * row_h)
+            bottom = round((position + 1) * row_h) - 1
+            top = round(position * row_h) if tinted else bottom - bar_h
             for j, (track, bar) in enumerate(self.bars[i]):
                 pct, timer = self.seg_texts[i][j], self.seg_timers[i][j]
                 if j >= len(windows):
@@ -2516,20 +2480,23 @@ class QuotaMeter:
                 blocked_by_month = provider == "kimi" and month_empty and window["tag"] != "月"
                 muted = error or blocked_by_month
                 ink = self.muted_color if muted else self._remain_color(rem, i, palette)
+                fill = _blend(self.bg, ink, TINT_STRENGTH) if tinted else ink
                 value_ink = ink if muted or rem <= 25 else self.fg
+                if tinted:
+                    value_ink = fill_text_color(value_ink, fill, track_color)
                 left = zone_x + (self.seg_w + self._column_gap) * j
                 right = zone_x + self.bars_zone if j == len(windows) - 1 else left + self.seg_w
                 slot_w = right - left
                 self.canvas.coords(pct, left, y_text)
-                value_text = _taskbar_prefix(windows, window) + format_percent(value)
-                fits = not self._bars_only and slot_w >= self._value_widths[i, j] + 1
+                value_text = format_percent(value)
+                fits = not self._bars_only and slot_w >= self._value_width + 1
                 self.canvas.itemconfig(pct, text=value_text, state="normal" if fits else "hidden", fill=value_ink)
                 timing = quota_timing(provider, window, mode, bool(error), now)[0]
                 show_limit = blocked_by_month and j == len(windows)-1 and not any(w["tag"] == "月" for w in windows)
                 if show_limit:
                     timing = "月已尽"
                 if self.width < self.auto_width:
-                    space = slot_w - self._value_widths[i, j] - 5
+                    space = slot_w - self._value_width - 5
                     timing = _fit_timer(timing, self.seg_resets[i][j], now, space, self.font_cd)
                     if show_limit:
                         self.canvas.itemconfig(label_item, text="kimi" if timing else "kimi!")
@@ -2539,14 +2506,18 @@ class QuotaMeter:
                     hint_x = left + self.font_seg.measure(value_text) + 5
                     if hint_x + self.font_top.measure("上次") + 5 <= right - self.font_cd.measure(timing):
                         self.canvas.coords(stale_item, hint_x, y_text)
-                        self.canvas.itemconfig(stale_item, state="normal", fill=self.muted_color)
+                        self.canvas.itemconfig(stale_item, state="normal", fill=value_ink)
                 self.canvas.coords(timer, right, y_text)
+                timer_ink = palette["critical"] if show_limit else clock_color
+                if tinted:
+                    timer_ink = fill_text_color(timer_ink, fill, track_color)
                 self.canvas.itemconfig(timer, text=timing, state="normal" if timing else "hidden",
-                                       fill=palette["critical"] if show_limit else self.muted_color)
+                                       fill=timer_ink)
                 fill_w = min(slot_w, max(2, round(slot_w * value / 100))) if value else 0
-                self.canvas.coords(track, left, bottom - bar_h, right, bottom)
-                self.canvas.coords(bar, left, bottom - bar_h, left + fill_w, bottom)
-                self.canvas.itemconfig(bar, fill=ink)
+                self.canvas.coords(track, left, top, right, bottom)
+                self.canvas.coords(bar, left, top, left + fill_w, bottom)
+                self.canvas.itemconfig(track, fill=track_color)
+                self.canvas.itemconfig(bar, fill=fill)
         if hasattr(self.canvas, "commit"):
             self.canvas.commit()
         self._last_layout = layout
@@ -2630,7 +2601,8 @@ class MeterPreview(QuotaMeter):
         size = self.font_seg.cget("size")
         note = " · 间距超出预览" if visible_x != x else ""
         narrow = " · 右键看时间" if self.width < self.auto_width else ""
-        self.caption.configure(text=f"示例 · {size} pt · {self.width} 像素{narrow}{note}")
+        style = METER_STYLES[self._style(self.tb_h)]
+        self.caption.configure(text=f"{style} · {size} pt · {self.width} 像素{narrow}{note}")
 
 
 class TokenDuck(QuotaMeter):
@@ -3269,6 +3241,7 @@ class TokenDuck(QuotaMeter):
                 except (OSError, OverflowError, ValueError):
                     pass
             sections.append({"id": provider, "title": title, "color": color, "plan": plan,
+                             "periods": [w["tag"] for w in _taskbar_windows(provider, data)],
                              "windows": rows, "notes": notes, "error": error, "updated": updated,
                              "limited": limited, "display_mode": mode})
         return sections
@@ -3916,8 +3889,11 @@ class TokenDuck(QuotaMeter):
     def _apply_monitoring(self, settings):
         previous = enabled_providers(self.cfg)
         current = enabled_providers(settings)
+        network_changed = any(self.cfg.get(key) != settings.get(key)
+                              for key in ("network_mode", "proxy_address"))
+        notify_changed = self.cfg.get("notify_recovery") != settings["notify_recovery"]
         with self._state_lock:
-            if self.cfg.get("notify_recovery") != settings["notify_recovery"]:
+            if notify_changed:
                 self._availability.clear()
             self.cfg.update(settings)
             self._activated.update(set(current) - set(previous))
@@ -3933,8 +3909,9 @@ class TokenDuck(QuotaMeter):
                 self._cache_owners.pop(provider, None)
                 self._cache_proofs.pop(provider, None)
                 self._account_notices.pop(provider, None)
-        _configure_network(settings)
-        if not settings["notify_recovery"] or previous != current:
+        if network_changed:
+            _configure_network(settings)
+        if (notify_changed and not settings["notify_recovery"]) or previous != current:
             self._recovery_notice.close()
         if current != previous:
             self._update_account_status()
@@ -3993,13 +3970,26 @@ class TokenDuck(QuotaMeter):
             button.pack(side="left", padx=(5, 0))
             self._settings_mode_buttons[value] = button
 
-        ttk.Label(panel, text="进度条配色").grid(row=4, column=0, sticky="w", pady=(8, 5))
-        ttk.Label(panel, text="点击平台色块可单独选色").grid(row=4, column=1, sticky="e", pady=(8, 5))
+        ttk.Label(panel, text="显示样式").grid(row=4, column=0, sticky="w", pady=(6, 4))
+        style = tk.StringVar(window, value=self.cfg.get("meter_style", "auto"))
+        styles = ttk.Frame(panel)
+        styles.grid(row=4, column=1, sticky="e", pady=(6, 4))
+        self._style_buttons = {}
+
+        def change_style():
+            preview.update(meter_style=style.get())
+            sync_width()
+
+        for key, title in METER_STYLES.items():
+            button = ttk.Radiobutton(styles, text=title, variable=style, value=key,
+                                     style="Quota.Toolbutton", command=change_style)
+            button.pack(side="left", padx=(4, 0))
+            self._style_buttons[key] = button
         picker = self._settings_palette = PalettePicker(
             panel, self.bg, self.cfg["palette"], self.cfg["custom_colors"],
             on_change=lambda scheme, inks: preview.update(palette=scheme, custom_colors=inks))
         picker.grid(row=5, column=0, columnspan=2, sticky="ew")
-        ttk.Label(panel, text="余量 ≤25% 显橙色，≤10% 显红色。").grid(
+        ttk.Label(panel, text="点击色块可单独选色。余量 ≤25% 提醒，≤10% 显红色。").grid(
             row=6, column=0, columnspan=2, sticky="w", pady=(5, 7))
 
         values = self._settings_fields = {}
@@ -4121,6 +4111,7 @@ class TokenDuck(QuotaMeter):
                 messagebox.showinfo("账户操作进行中", "请等待当前验证完成或取消登录后再停用平台。", parent=window)
                 return
             settings = dict(self.cfg, quota_display=mode.get(), palette=picker.scheme.get(),
+                            meter_style=style.get(),
                             enabled_providers=selected(), **{k: v.get() for k, v in flags.items()},
                             custom_colors=list(picker.custom), network_mode=network.get())
             settings["meter_width"] = 0
@@ -4167,6 +4158,7 @@ class TokenDuck(QuotaMeter):
                 for variable, token in traces:
                     variable.trace_remove("write", token)
                 self._settings_fields = {}
+                self._style_buttons = {}
                 self._width_auto = self._width_slider = self._width_entry = None
                 self._settings_providers = self._settings_options = {}
                 self._settings_preview = None
@@ -4534,12 +4526,12 @@ def self_check():
                 isinstance(button, ttk.Radiobutton) for button in choices.values())
             picker = bar._settings_palette
             picker.choices["coast"].invoke()
-            report["palette_picker_available"] = (picker.scheme.get() == "coast" and len(picker.choices) == 5
+            report["palette_picker_available"] = (picker.scheme.get() == "coast" and len(picker.choices) == len(SCHEMES)+1
                                                   and len(picker.swatches) == len(PROVIDERS))
             preview = bar._settings_preview
             bar._settings_fields["data_font_size"].set("14")
             report["preview_is_independent"] = (preview.canvas is not bar.canvas and
-                preview.canvas.itemcget(preview.seg_texts[0][0], "text") == "周 82%" and
+                preview.canvas.itemcget(preview.seg_texts[0][0], "text") == "82%" and
                 preview.canvas.itemcget(preview.bars[0][0][1], "fill") == _quota_palette(bar.bg, "coast")["providers"][0]
                 and bar.cfg["palette"] == "classic" and bar.cfg["data_font_size"] != 14)
             report["large_font_keeps_progress"] = all(
@@ -4547,6 +4539,16 @@ def self_check():
             bar._settings_providers["agy"].invoke()
             report["four_provider_preview"] = (enabled_providers(preview.cfg) == PROVIDERS and
                 all(preview.canvas.itemcget(i, "state") == "normal" for i in preview.seg_timers[3]))
+            widths = set()
+            for key in ("compact", "accent", "tint", "auto"):
+                bar._style_buttons[key].invoke()
+                widths.add((preview.width, preview.min_width))
+            report["styles_share_width"] = len(widths) == 1
+            report["bottom_margin"] = preview.canvas.coords(preview.bars[3][0][0])[3] == preview.tb_h - 1
+            report["numeric_meter"] = all(
+                preview.canvas.itemcget(item, "text").endswith("%")
+                and " " not in preview.canvas.itemcget(item, "text")
+                for items in preview.seg_texts for item in items if preview.canvas.itemcget(item, "state") == "normal")
             bar._settings_providers["agy"].invoke()
             width = preview.min_width + 1
             bar._width_slider.set(width)

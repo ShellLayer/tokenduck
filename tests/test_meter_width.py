@@ -89,9 +89,9 @@ class WidthTests(unittest.TestCase):
         bar._availability["kimi"] = ("version", False)
         bar._schedule_refresh = Mock()
         expected = dict(bar.last_success)
-        with patch.object(app, "_configure_network"), patch.object(app, "ACCOUNT_STORE") as store:
-            for width in (240, 164, 315, 460, 0):
-                bar._apply_monitoring(dict(bar.cfg, meter_width=width))
+        with patch.object(app, "_configure_network") as network, patch.object(app, "ACCOUNT_STORE") as store:
+            for width, style in zip((240, 164, 315, 460, 0), ("auto", "compact", "accent", "tint", "auto")):
+                bar._apply_monitoring(dict(bar.cfg, meter_width=width, meter_style=style))
                 bar.render()
                 self.assertEqual(bar.last_success, expected)
                 self.assertEqual(bar._auth_paused, {"codex": ("version",)})
@@ -101,6 +101,8 @@ class WidthTests(unittest.TestCase):
                 self.assertFalse(bar._activated)
             self.assertFalse(store.mock_calls)
             bar._schedule_refresh.assert_not_called()
+            network.assert_not_called()
+            bar._recovery_notice.close.assert_not_called()
 
     def test_save_width_during_a_refresh_then_recover_each_connection(self):
         bar = self.bar
@@ -133,7 +135,7 @@ class WidthTests(unittest.TestCase):
         workers = bar._schedule_refresh()
         try:
             self.assertTrue(blocked.wait(5))
-            bar._apply_monitoring(dict(bar.cfg, meter_width=181))
+            bar._apply_monitoring(dict(bar.cfg, meter_width=181, meter_style="tint"))
             bar.render()
         finally:
             release.set()
@@ -148,9 +150,9 @@ class WidthTests(unittest.TestCase):
         self.assertEqual(set(bar._server_cooldown), {"zcode"})
         for reader in readers.values():
             reader.side_effect = None
-        for width, now, expected in ((317, 106, ["kimi"]), (181, 109, ["codex"]),
-                                     (241, 160, ["agy"]), (201, 221, ["zcode"])):
-            bar._apply_monitoring(dict(bar.cfg, meter_width=width))
+        for width, style, now, expected in ((317, "compact", 106, ["kimi"]), (181, "accent", 109, ["codex"]),
+                                           (241, "tint", 160, ["agy"]), (201, "auto", 221, ["zcode"])):
+            bar._apply_monitoring(dict(bar.cfg, meter_width=width, meter_style=style))
             if now == 109:
                 signature.return_value = ("b",)
             clock.return_value = now

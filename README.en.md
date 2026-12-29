@@ -39,9 +39,9 @@ At startup, TokenDuck verifies each cached reading against the local account and
 
 The account window distinguishes temporary failures, rate limiting and connections that need authentication. After a login rejection, automatic checks pause for that provider. TokenDuck retries when it detects a change to local login files. You can also choose **验证连接** to verify manually. Use **连接方式** (connection methods) to manage sign-in and keys.
 
-The classic palette uses Codex green, Kimi blue, GLM purple and Antigravity teal. Preview Classic, Coast, Garden or Slate in display settings, or click a provider swatch to choose your own color. Save to apply. Low remaining capacity turns orange at 25% and red at 10% in every scheme.
+Choose Auto, C (smaller numerals), D (colored provider labels) or E (filled bars) in display settings. Auto uses available row height. A manual selection stays in place across refreshes and restarts. Preview Vivid, Classic, Coast, Garden or Slate in light or dark mode, or customize individual colors. Low-quota warnings use a palette-specific accent at 25% remaining and red at 10%.
 
-The standard two columns show 5-hour and weekly quotas. Single windows and other combinations show the reported period when available. A red percentage remains visible when a bar runs empty. Tiny readings that would round to zero show as `<0.01%`, with `>99.99%` in the opposite mode. Display settings preview the shared layout with sample readings at the current taskbar height.
+The standard two columns show 5-hour and weekly quotas. The meter displays percentages and countdowns without period prefixes. Right-click to check the periods. A red percentage remains visible when a bar runs empty. Tiny readings that would round to zero show as `<0.01%`, with `>99.99%` in the opposite mode. Display settings preview the shared layout with sample readings at the current taskbar height.
 
 Adjust **显示宽度** with the slider or a pixel value. Select **自动** to restore automatic sizing. Narrow layouts prioritize percentages and shorten or omit countdowns. Right-click for detailed readings and times.
 

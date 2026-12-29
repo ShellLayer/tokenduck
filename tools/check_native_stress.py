@@ -26,6 +26,7 @@ def main():
 
     def update(index):
         bar.cfg["meter_width"] = (0, 181, 327, 460, 120)[(index // 10) % 5]
+        bar.cfg["meter_style"] = ("accent", "tint", "compact", "auto")[(index // 10) % 4]
         bar.data = {"rate_limit": {"primary_window": {"used_percent": index % 100, "limit_window_seconds": 18000}}}
         bar.kimi_data = {"windows": [{"tag": "5h", "used_percent": (index+20) % 100}]}
         bar.zcode_data = {"windows": [{"tag": "5h", "used_percent": (index+40) % 100}]}

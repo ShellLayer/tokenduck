@@ -212,6 +212,10 @@ def main():
 
         def check_monitoring():
             providers = bar._settings_providers
+            for key in ("compact", "accent", "tint", "auto"):
+                bar._style_buttons[key].invoke()
+                assert bar._settings_preview.cfg["meter_style"] == key
+                assert bar.cfg["meter_style"] == "auto"
             assert not providers["agy"].instate(["selected"])
             preview = bar._settings_preview
             original_width = preview.width
@@ -289,8 +293,10 @@ def main():
             assert preview.canvas.itemcget(preview.bars[0][0][1], "fill") == quota_palette(
                 bar.bg, "custom", picker.custom)["providers"][0]
             end_watch("settings")
+            bar._style_buttons["tint"].invoke()
             bar._settings_save_button.invoke()
             cfg = app.load_config()
+            assert cfg["meter_style"] == "tint"
             assert cfg["meter_width"] == target == bar.width
             assert cfg["smart_refresh"] and cfg["notify_recovery"]
             assert (cfg["network_mode"], cfg["proxy_address"]) == ("custom", "127.0.0.1:8123")
@@ -300,6 +306,8 @@ def main():
             assert not bar._settings_window.winfo_exists()
             bar.show_display_settings(hidden=True)
             assert bar._network_buttons["custom"].instate(["selected"])
+            assert bar._style_buttons["tint"].instate(["selected"])
+            bar._style_buttons["compact"].invoke()
             assert bar._settings_preview.width == target
             assert not bar._width_auto.instate(["selected"])
             bar._width_auto.invoke()
@@ -311,7 +319,9 @@ def main():
             assert app.load_config()["meter_width"] == target == bar.width
             assert bar.cfg["palette"] == cfg["palette"] == app.load_config()["palette"]
             assert app.load_config()["network_mode"] == "custom"
+            assert bar.cfg["meter_style"] == app.load_config()["meter_style"] == "tint"
             bar.show_display_settings(hidden=True)
+            bar._style_buttons["accent"].invoke()
             bar._width_auto.invoke()
             bar._network_buttons["auto"].invoke()
             for option in bar._settings_options.values():

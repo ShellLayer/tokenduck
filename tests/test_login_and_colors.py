@@ -287,6 +287,18 @@ class AccountActions(unittest.TestCase):
 
 
 class Colors(unittest.TestCase):
+    def test_tinted_alert_text_is_readable_on_both_halves(self):
+        for bg in ("#edf1f5", "#20242a"):
+            track = colors.blend(bg, colors.contrast_text_color(bg), .07)
+            for scheme in colors.SCHEMES:
+                for key in ("critical", "warning"):
+                    ink = colors.quota_palette(bg, scheme)[key]
+                    fill = colors.blend(bg, ink, colors.TINT_STRENGTH)
+                    text = colors.fill_text_color(ink, fill, track)
+                    for base in (fill, track):
+                        lo, hi = sorted(map(colors._luminance, (text, base)))
+                        self.assertGreaterEqual((hi + .05)/(lo + .05), 4.5)
+
     def test_all_presets_reach_the_native_drawing_model_and_preserve_alerts(self):
         bar = bare_bar()
         bar.cfg["enabled_providers"] = list(app.PROVIDERS)
@@ -301,7 +313,7 @@ class Colors(unittest.TestCase):
                 actual = tuple(bar.canvas.items[f"fg{i}-0"]["fill"] for i in range(len(app.PROVIDERS)))
                 self.assertEqual(actual, palette["providers"])
                 seen.add(actual)
-                self.assertEqual(bar._remain_color(25, 1, palette), colors.quota_palette(bg)["warning"])
+                self.assertEqual(bar._remain_color(25, 1, palette), palette["warning"])
                 self.assertEqual(bar._remain_color(10, 1, palette), colors.quota_palette(bg)["critical"])
             self.assertEqual(len(seen), len(colors.SCHEMES))
 

@@ -25,19 +25,18 @@ class QuotaPeriodTests(unittest.TestCase):
         self.assertEqual([w["tag"] for w in windows], ["5h", "w", "14d", "90m", "", ""])
         self.assertTrue(all(w["used_percent"] == 25 for w in windows))
 
-    def test_codex_labels_match_actual_duration_on_both_surfaces(self):
+    def test_codex_period_only_in_menu(self):
         bar = bare_bar()
         bar.anchor = lambda: bar._layout_rows(48)
-        for seconds, label, heading in (
-                (18000, "5h", "5 小时额度"), (604800, "周", "周额度"),
-                (7200, "2h", "2 小时额度"), (86400, "1d", "1 天额度"),
-                ("2592000", "30d", "30 天额度"), (5400, "90m", "90 分钟额度"),
-                (45, "45s", "45 秒额度")):
+        for seconds, heading in (
+                (18000, "5 小时额度"), (604800, "周额度"),
+                (7200, "2 小时额度"), (86400, "1 天额度"),
+                ("2592000", "30 天额度"), (5400, "90 分钟额度"), (45, "45 秒额度")):
             with self.subTest(seconds=seconds):
                 window = {"used_percent": 40, "limit_window_seconds": seconds}
                 bar.data = {"rate_limit": {"primary_window": window}}
                 bar.render()
-                self.assertEqual(bar.canvas.items["pct0-0"]["text"], label + " 60%")
+                self.assertEqual(bar.canvas.items["pct0-0"]["text"], "60%")
                 codex = bar.subscription_sections(now=1000)[0]
                 self.assertEqual(subscription_menu_rows([codex])[0], ("Codex · " + heading, True))
 
@@ -61,7 +60,7 @@ class QuotaPeriodTests(unittest.TestCase):
                 windows = [{"used_percent": 2}, {"tag": None, "secs": 7200, "used_percent": 12}]
                 visible = app._display_windows(provider, {"windows": windows})
                 self.assertEqual([w["tag"] for w in visible], ["", "2h"])
-                self.assertEqual(app._taskbar_prefix(visible, visible[0]), "")
+                self.assertEqual(app._taskbar_windows(provider, {"windows": windows})[0]["tag"], "")
         monthly = {"windows": [{"used_percent": 25}], "used_percent": 25, "limit": 120, "remaining": 90}
         self.assertEqual(app._display_windows("zcode", monthly)[0]["tag"], "月")
         self.assertEqual(app._display_windows("kimi", {"used_ratio": .25})[0]["tag"], "月")

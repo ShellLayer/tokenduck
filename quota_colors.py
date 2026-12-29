@@ -1,5 +1,6 @@
 """Taskbar progress colors and the display settings picker."""
 
+from functools import lru_cache
 import re
 import tkinter as tk
 from tkinter import colorchooser, ttk
@@ -7,11 +8,13 @@ from tkinter import colorchooser, ttk
 
 # Provider order is Codex, Kimi, GLM, Antigravity.
 SCHEMES = {
-    "classic": ("经典", ("#58bc83", "#6caaff", "#bd9aff", "#52d6da"), ("#24855b", "#2f6fc6", "#8355bd", "#007d85")),
-    "coast": ("海岸", ("#68bfff", "#62d3bd", "#e6cd78", "#b7a2ff"), ("#217bb5", "#087e72", "#816a16", "#7052ad")),
-    "garden": ("花园", ("#ed9ebe", "#aecb78", "#9eaaff", "#6bd7c8"), ("#a64073", "#5a791f", "#555fb4", "#087569")),
-    "slate": ("石墨", ("#ccdae5", "#92b4cb", "#b7a9c8", "#8bc3b4"), ("#405364", "#446e85", "#715c80", "#376e60")),
+    "vivid": ("鲜明", ("#43dc98", "#60acff", "#d193ff", "#ffae4c"), ("#00915b", "#156ee1", "#993ed4", "#dd6b00")),
+    "classic": ("经典", ("#80d379", "#8e9fff", "#f592bc", "#4bd2dd"), ("#347b25", "#4656bc", "#b13170", "#00778a")),
+    "coast": ("海岸", ("#59bbff", "#ffab86", "#53dfc3", "#ba9cff"), ("#076daf", "#bc5237", "#00836b", "#7e48bf")),
+    "garden": ("花园", ("#ff91ba", "#b7df61", "#7ea6ff", "#ffcd69"), ("#b42b68", "#568108", "#475bd2", "#aa6b00")),
+    "slate": ("石墨", ("#dde5f0", "#f9b57e", "#66d1c8", "#d2a4eb"), ("#384966", "#ab5822", "#007b75", "#8a4c9c")),
 }
+TINT_STRENGTH = .33
 
 
 def blend(c1, c2, t):
@@ -36,7 +39,8 @@ def _luminance(color):
     return sum(v * weight for v, weight in zip(linear, (0.2126, 0.7152, 0.0722)))
 
 
-def _readable_color(color, bg_lum):
+@lru_cache(maxsize=256)
+def _readable_color(color, bg_lum, minimum=3):
     # Keep the chosen ink wherever possible, tinting only for a low-contrast taskbar.
     black_contrast = (bg_lum + 0.05) / 0.05
     white_contrast = 1.05 / (bg_lum + 0.05)
@@ -44,9 +48,18 @@ def _readable_color(color, bg_lum):
     for step in range(21):
         ink = color if step == 0 else blend(color, target, step / 20)
         lo, hi = sorted((bg_lum, _luminance(ink)))
-        if (hi + 0.05) / (lo + 0.05) >= 3:
+        if (hi + 0.05) / (lo + 0.05) >= minimum:
             return ink
     return target
+
+
+@lru_cache(maxsize=256)
+def fill_text_color(ink, fill, track):
+    """A number may straddle the filled and unfilled parts of a meter."""
+    low, high = sorted((_luminance(fill), _luminance(track)))
+    # Choose the stronger of light and dark text against its worst background.
+    worst = low if (low + .05) / .05 >= 1.05 / (high + .05) else high
+    return _readable_color(ink, worst, 4.5)
 
 
 def quota_palette(bg, scheme="classic", custom=()):
@@ -58,7 +71,14 @@ def quota_palette(bg, scheme="classic", custom=()):
         providers = tuple(_readable_color(color, lum) for color in custom)
     else:
         providers = SCHEMES.get(scheme, SCHEMES["classic"])[2 if light else 1]
-    return {"providers": providers, "warning": "#9c640c" if light else "#e5b366",
+    warning = "#9c640c" if light else "#e5b366"
+    if scheme in ("vivid", "slate"):
+        warning = "#b02b79" if light else "#ff98d2"
+    elif scheme == "garden":
+        warning = "#007477" if light else "#42e7e1"
+    lum = _luminance(bg)
+    return {"providers": providers, "warning": warning,
+            "labels": tuple(_readable_color(c, lum, 4.5) for c in providers),
             "critical": "#c9434e" if light else "#ef8586"}
 
 
@@ -81,7 +101,7 @@ class PalettePicker(ttk.Frame):
             self.columnconfigure(column, weight=1, uniform="scheme")
             self.choices[value] = button
         row = ttk.Frame(self)
-        row.grid(row=1, column=0, columnspan=5, sticky="w", pady=(7, 0))
+        row.grid(row=1, column=0, columnspan=len(self.choices), sticky="w", pady=(7, 0))
         for index, name in enumerate(("Codex", "Kimi", "GLM", "AGY")):
             button = ttk.Button(row, text=name, compound="left", command=lambda i=index: self.pick(i))
             button.pack(side="left", padx=(0, 4))

@@ -78,7 +78,7 @@ def main():
                 bar._settings_mode_buttons[mode].invoke()
                 assert bar._settings_mode_buttons[mode].instate(["selected"])
                 assert preview.quota_display() == mode and bar.quota_display() == old_mode
-                expected = "周 18%" if mode == "used" else "周 82%"
+                expected = "18%" if mode == "used" else "82%"
                 assert preview.canvas.itemcget(preview.seg_texts[0][0], "text") == expected
                 bar._settings_save_button.invoke()
                 assert bar.quota_display() == mode and app.load_config()["quota_display"] == mode

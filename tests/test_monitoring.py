@@ -49,7 +49,10 @@ class SelectionTests(unittest.TestCase):
                             continue
                         self.assertEqual(label["state"], "normal")
                         self.assertEqual(label["coords"][1], (subset.index(p)+.5)*48/count)
-                        self.assertEqual(items[f"fg{i}-0"]["fill"], bar._provider_palette()["providers"][i])
+                        ink = bar._provider_palette()["providers"][i]
+                        if count <= 2:
+                            ink = app._blend(bar.bg, ink, app.TINT_STRENGTH)
+                        self.assertEqual(items[f"fg{i}-0"]["fill"], ink)
 
     def test_disabled_sources_do_not_start_workers_or_read_account_store(self):
         bar = bare_bar()
@@ -102,7 +105,7 @@ class SelectionTests(unittest.TestCase):
         bar.kimi_error = None
         bar.kimi_data["reset_at"] = time.time()-60
         bar.render()
-        self.assertEqual(items["label1"]["fill"], bar.muted_color)
+        self.assertEqual(items["label1"]["fill"], bar._provider_palette()["labels"][1])
         self.assertNotIn("订阅月额度已用尽", str(bar.subscription_sections()[1]["notes"]))
 
 

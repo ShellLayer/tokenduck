@@ -31,9 +31,9 @@ class PercentPrecisionTests(unittest.TestCase):
         win = {"tag": "w", "used_percent": 1, "amount": 60000, "amount_left": 59424, "amount_used": 575}
         self.bar.zcode_data = {"windows": [win]}
         self.assertIn("每周 59,424 / 60,000 · 99.04%", self.menu("remaining"))
-        self.assertEqual(self.bar.canvas.items["pct2-0"]["text"], "周 99.04%")
+        self.assertEqual(self.bar.canvas.items["pct2-0"]["text"], "99.04%")
         self.assertIn("每周 576 / 60,000（折算） · 0.96%", self.menu("used"))
-        self.assertEqual(self.bar.canvas.items["pct2-0"]["text"], "周 0.96%")
+        self.assertEqual(self.bar.canvas.items["pct2-0"]["text"], "0.96%")
         self.assertEqual(win["amount_used"], 575)
         self.assertNotIn("derived_used", win)
 
@@ -42,8 +42,8 @@ class PercentPrecisionTests(unittest.TestCase):
                               "used_ratio": .00001, "code_used_ratio": .00001}
         for mode, short, monthly in (("remaining", "<0.01%", ">99.99%"), ("used", ">99.99%", "<0.01%")):
             text = self.menu(mode)
-            self.assertEqual(self.bar.canvas.items["pct1-0"]["text"], f"5h {short}")
-            self.assertEqual(self.bar.canvas.items["pct1-1"]["text"], f"月 {monthly}")
+            self.assertEqual(self.bar.canvas.items["pct1-0"]["text"], short)
+            self.assertEqual(self.bar.canvas.items["pct1-1"]["text"], monthly)
             self.assertIn(monthly, text)
             self.assertIn("消耗月总额度的 <0.01%", text)
         self.bar.kimi_data = {"used_ratio": 0}
@@ -71,7 +71,7 @@ class PercentPrecisionTests(unittest.TestCase):
     def test_legacy_monthly_cache_uses_exact_counts(self):
         self.bar.zcode_data = {"limit": 8000, "used": 140, "remaining": 7860, "used_percent": 2}
         self.assertIn("月总额度：剩余 98.25% · 7,860 / 8,000", self.menu("remaining"))
-        self.assertEqual(self.bar.canvas.items["pct2-0"]["text"], "月 98.25%")
+        self.assertEqual(self.bar.canvas.items["pct2-0"]["text"], "98.25%")
 
     def test_kimi_breakdown_and_taskbar_have_matching_precision(self):
         self.bar.kimi_data = {"windows": [{"tag": "5h", "used_percent": 1.16}],
@@ -79,10 +79,10 @@ class PercentPrecisionTests(unittest.TestCase):
         text = self.menu("remaining")
         self.assertIn("月总额度：剩余 85.50%", text)
         self.assertIn("消耗月总额度的 0.24%", text)
-        self.assertEqual(self.bar.canvas.items["pct1-0"]["text"], "5h 98.84%")
-        self.assertEqual(self.bar.canvas.items["pct1-1"]["text"], "月 85.50%")
+        self.assertEqual(self.bar.canvas.items["pct1-0"]["text"], "98.84%")
+        self.assertEqual(self.bar.canvas.items["pct1-1"]["text"], "85.50%")
         self.assertIn("月总额度：已用 14.50%", self.menu("used"))
-        self.assertEqual(self.bar.canvas.items["pct1-0"]["text"], "5h 1.16%")
+        self.assertEqual(self.bar.canvas.items["pct1-0"]["text"], "1.16%")
 
     def test_integer_fraction_and_stale_transitions_do_not_move_slots(self):
         positions = set()
