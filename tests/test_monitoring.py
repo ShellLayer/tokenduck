@@ -23,7 +23,7 @@ class SelectionTests(unittest.TestCase):
                     "notify_recovery": "false", "smart_refresh": 1, "offset_x": -5,
                     "enabled_providers": selected}), encoding="utf-8")
                 cfg = app.load_config()
-                self.assertEqual(app.enabled_providers(cfg), app.PROVIDERS)
+                self.assertEqual(app.enabled_providers(cfg), app.DEFAULT_PROVIDERS)
                 self.assertFalse(cfg["smart_refresh"] or cfg["notify_recovery"])
                 self.assertEqual(cfg["offset_x"], 0)
             app.save_config(dict(cfg, enabled_providers=["zcode", "kimi", "zcode"], notify_recovery=True))
@@ -34,7 +34,7 @@ class SelectionTests(unittest.TestCase):
         bar = bare_bar()
         bar.anchor = lambda: bar._layout_rows(48)
         items = bar.canvas.items
-        for count in (1, 2, 3):
+        for count in (1, 2, 3, 4):
             for subset in combinations(app.PROVIDERS, count):
                 with self.subTest(subset=subset):
                     bar.cfg["enabled_providers"] = list(subset)

@@ -5,12 +5,12 @@ import tkinter as tk
 from tkinter import colorchooser, ttk
 
 
-# Provider order is Codex, Kimi, GLM. Each scheme has dark- and light-taskbar inks.
+# Provider order is Codex, Kimi, GLM, Antigravity.
 SCHEMES = {
-    "classic": ("经典", ("#58bc83", "#6caaff", "#bd9aff"), ("#24855b", "#2f6fc6", "#8355bd")),
-    "coast": ("海岸", ("#68bfff", "#62d3bd", "#e6cd78"), ("#217bb5", "#087e72", "#816a16")),
-    "garden": ("花园", ("#ed9ebe", "#aecb78", "#9eaaff"), ("#a64073", "#5a791f", "#555fb4")),
-    "slate": ("石墨", ("#ccdae5", "#92b4cb", "#b7a9c8"), ("#405364", "#446e85", "#715c80")),
+    "classic": ("经典", ("#58bc83", "#6caaff", "#bd9aff", "#52d6da"), ("#24855b", "#2f6fc6", "#8355bd", "#007d85")),
+    "coast": ("海岸", ("#68bfff", "#62d3bd", "#e6cd78", "#b7a2ff"), ("#217bb5", "#087e72", "#816a16", "#7052ad")),
+    "garden": ("花园", ("#ed9ebe", "#aecb78", "#9eaaff", "#6bd7c8"), ("#a64073", "#5a791f", "#555fb4", "#087569")),
+    "slate": ("石墨", ("#ccdae5", "#92b4cb", "#b7a9c8", "#8bc3b4"), ("#405364", "#446e85", "#715c80", "#376e60")),
 }
 
 
@@ -26,7 +26,7 @@ def contrast_text_color(bg):
 
 
 def valid_custom(colors):
-    return (isinstance(colors, (tuple, list)) and len(colors) == 3 and
+    return (isinstance(colors, (tuple, list)) and len(colors) in (3, 4) and
             all(isinstance(color, str) and re.fullmatch(r"#[0-9a-fA-F]{6}", color) for color in colors))
 
 
@@ -53,6 +53,8 @@ def quota_palette(bg, scheme="classic", custom=()):
     light = contrast_text_color(bg) != "#ffffff"
     if scheme == "custom" and valid_custom(custom):
         lum = _luminance(bg)
+        if len(custom) == 3:
+            custom = (*custom, SCHEMES["classic"][2 if light else 1][3])
         providers = tuple(_readable_color(color, lum) for color in custom)
     else:
         providers = SCHEMES.get(scheme, SCHEMES["classic"])[2 if light else 1]
@@ -67,6 +69,8 @@ class PalettePicker(ttk.Frame):
         self.on_change = on_change
         self.scheme = tk.StringVar(self, value=scheme)
         self.custom = list(custom)
+        if len(self.custom) == 3:
+            self.custom.append(quota_palette(bg)["providers"][3])
         self.choices, self.swatches = {}, []
         self._images = []
         for column, (value, label) in enumerate(
@@ -78,7 +82,7 @@ class PalettePicker(ttk.Frame):
             self.choices[value] = button
         row = ttk.Frame(self)
         row.grid(row=1, column=0, columnspan=5, sticky="w", pady=(7, 0))
-        for index, name in enumerate(("Codex", "Kimi", "GLM")):
+        for index, name in enumerate(("Codex", "Kimi", "GLM", "AGY")):
             button = ttk.Button(row, text=name, compound="left", command=lambda i=index: self.pick(i))
             button.pack(side="left", padx=(0, 4))
             self.swatches.append(button)

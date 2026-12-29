@@ -3,7 +3,7 @@
 <p align="center">AI 额度，一眼就有数。<br>Always-visible AI subscription quotas in your Windows taskbar.</p>
 <p align="center"><a href="https://github.com/ShellLayer/tokenduck/releases/latest">下载 Windows 版</a> · <a href="docs/USAGE.md">使用指南</a> · <a href="docs/PRIVACY.md">隐私与账号保护</a> · <a href="README.en.md">English</a></p>
 
-TokenDuck 将 **Codex、Kimi 和 GLM Coding Plan / ZCode** 的额度与重置倒计时常驻显示在 Windows 任务栏上，可统一选择显示剩余或已用。无需点击展开，也没有长期占用任务栏的独立窗口按钮。
+TokenDuck 将 **Codex、Kimi、GLM Coding Plan / ZCode 和 Antigravity** 的额度与重置倒计时常驻显示在 Windows 任务栏上，可统一选择显示剩余或已用。无需点击展开，也没有长期占用任务栏的独立窗口按钮。
 
 <p align="center"><img src="assets/preview.svg" width="700" alt="TokenDuck 显示示意，使用示例数据"></p>
 
@@ -12,13 +12,13 @@ TokenDuck 将 **Codex、Kimi 和 GLM Coding Plan / ZCode** 的额度与重置倒
 ## 特点
 
 - **一眼可见**。通常左列为 5 小时额度，右列为周额度。单个窗口或其他组合会标注服务端提供的周期，例如 `2h`、`周` 或 `月`。
-- **按需监控**。额度直接嵌入任务栏，默认三家各占一行，至少保留一家。停用后不再查询该平台的额度，保留已有登录。
+- **单列自适应**。每个平台独占一行，单周期占满整行，双周期左右并排。可选一至四家，第四行沿用前三行的宽度。Antigravity 需要主动勾选。
 - **图标避让**。任务栏变拥挤时，额度区域会根据测得的按钮位置移动或缩窄。完全没有空隙时暂时让出显示和点击区域，空隙恢复后自动出现。
 - **实时预览**。拖动滑块或输入像素值调整显示宽度，勾选“自动”恢复自适应。设置窗口还可预览字号、间距、配色和剩余或已用模式。
 - **百分比精度**。整数省略小数部分，非整数保留两位小数，例如 `80%` 和 `85.50%`。微量消耗会显示为 `<0.01%`，对应余量为 `>99.99%`。
 - **满额也显示**：Kimi 未使用的有效额度窗口显示 `100%`。
 - **连接状态**。重启时核对缓存归属，匹配的上次读数才会置灰显示并标 `*`。换号或旧缓存无法核实时等待新读数。登录被拒后暂停该平台的自动查询。更新本机登录后程序会尝试恢复，也可在“账户与登录”中点“验证连接”。
-- **可选配色**。默认使用图中的 Codex 绿、Kimi 蓝、GLM 紫。设置里可预览经典、海岸、花园、石墨，也可以分别给三家选色。余量降至 25% 时转橙，降至 10% 时转红。
+- **可选配色**。经典配色为 Codex 绿、Kimi 蓝、GLM 紫、AGY 青。设置里可预览经典、海岸、花园、石墨，也可以单独选色。余量降至 25% 时转橙，降至 10% 时转红。
 - **右键详情**。Kimi 优先展示月总额度，用尽时标明加油包另计。GLM 显示 5 小时和每周的完整数值与总量。Codex 到期日来自匹配账号的本机官方登录记录，接口提供的 Spark、代码审查等额度单独列出。
 - **独立刷新**。各平台独立更新，重置到点或电脑唤醒后主动补查。平台仍返回同一旧周期时，两分钟内最多追加五次复查，遵守登录暂停和限流要求。
 - **恢复提醒**。可选 Windows 静音通知，仅在同一来源、同一组额度窗口的连续两次有效读数确认额度从耗尽变为可用时提醒。
@@ -63,10 +63,15 @@ GLM 的 5 小时额度动态恢复。恢复时间缺失或明显超出窗口时�
 | Codex / ChatGPT | 复用本机官方登录。在“连接方式”中可查看账单或确认重新登录 |
 | Kimi | 优先读取 Kimi 桌面端登录并尝试建立独立会话；支持主动选择浏览器连接或已有 Kimi Code key |
 | GLM Coding Plan / ZCode | 读取本机 ZCode 的套餐凭证，或使用已有 BigModel / Z.ai 套餐 key |
+| Antigravity / AGY | 通过 Google 签名的官方 CLI 读取 Gemini 模型组，右键查看其他模型组 |
+
+**启用 Antigravity**　先[安装官方 CLI 并登录](https://antigravity.google/docs/cli/)，确认 [`agy usage --json`](https://antigravity.google/docs/cli/commands/usage/) 可用，再到“显示与刷新设置”勾选 Antigravity。AGY 显示 Antigravity 内的 Gemini 模型组额度。Gemini 网页版和 API 计费额度不在本功能范围内。
+
+AGY 常规刷新间隔至少 15 分钟。它由官方 CLI 处理登录和联网，独立于 TokenDuck 的代理设置。TokenDuck 不读取 Google 登录文件、不发送提示词，不持久化 AGY 额度或触发恢复通知。详见[使用指南](docs/USAGE.md#antigravity)。
 
 TokenDuck 不接收账号密码。需要验证时，请在官方客户端或官方网页自行完成。Kimi 绑定账号后不会随浏览器换号而自动切换；导入新账号需主动操作并通过额度验证。浏览器连接默认关闭。
 
-订阅额度接口及本机登录格式可能随供应商更新变化，连接方式存在失效的可能。本项目与 OpenAI、Moonshot AI、智谱或 Z.ai 没有隶属或官方合作关系。
+订阅额度接口及本机登录格式可能随供应商更新变化，连接方式存在失效的可能。本项目与 OpenAI、Moonshot AI、智谱、Z.ai 或 Google 没有隶属或官方合作关系。
 
 ## 开发
 

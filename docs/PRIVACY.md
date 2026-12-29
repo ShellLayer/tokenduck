@@ -1,6 +1,12 @@
 # 隐私与账号保护
 
-TokenDuck 在本机运行，没有项目方运营的账号服务器、遥测或自动更新服务。额度请求直接发送到代码允许的供应商官方 HTTPS 地址。供应商仍会按其自身政策处理这些请求。
+TokenDuck 在本机运行，没有项目方运营的账号服务器、遥测或自动更新服务。内置额度请求直接发送到代码允许的供应商官方 HTTPS 地址。可选的 Antigravity 接入交给 Google 官方 CLI。供应商仍会按其自身政策处理这些请求。
+
+## Google 官方 CLI
+
+勾选 Antigravity 后，仅在标准安装目录查找 `agy.exe`。调用前通过 Windows PowerShell 核验 Authenticode 签名和 Google LLC 发布者，并检查命令帮助，程序更新后重新验证。验证失败则停止调用。TokenDuck 仅通过 [官方用量命令](https://antigravity.google/docs/cli/commands/usage/)查询，不读取 Google 登录文件、浏览器 Cookie 或 OAuth 令牌，不代理模型请求，不代为登录或登出。
+
+登录和服务端通信由 CLI 管理。TokenDuck 不向它传递项目内容、API key 或自定义代理设置。返回值只提取已识别模型组的周期、比例及重置时间，原始输出和错误文本不进入日志。由于查询结果缺少可靠的账号标识，AGY 不写入 `usage_cache.json`，不触发恢复提醒。用户主动执行的调试命令 `--once` 会输出启用平台的额度，分享之前请检查内容。
 
 ## 会读取什么
 

@@ -104,6 +104,7 @@ class WidthTests(unittest.TestCase):
 
     def test_save_width_during_a_refresh_then_recover_each_connection(self):
         bar = self.bar
+        bar.cfg["enabled_providers"] = list(app.PROVIDERS)
         bar._recovery_notice = Mock()
         bar._post_ui = Mock()
         bar._save_cache = Mock()
@@ -126,6 +127,9 @@ class WidthTests(unittest.TestCase):
         readers["codex"].side_effect = pending
         readers["kimi"].side_effect = app.TemporaryQuotaError("offline")
         readers["zcode"].side_effect = app.QuotaRateLimitError("429", 120)
+        readers["agy"] = self.enterContext(patch.object(app.antigravity, "fetch_antigravity",
+                                                        return_value=bar.agy_data))
+        readers["agy"].side_effect = app.TemporaryQuotaError("CLI timeout")
         workers = bar._schedule_refresh()
         try:
             self.assertTrue(blocked.wait(5))
@@ -140,11 +144,12 @@ class WidthTests(unittest.TestCase):
         self.assertEqual(bar.width, 181)
         self.assertTrue(all(getattr(bar, d) and getattr(bar, e) for d, e in app._ACCOUNT_FIELDS.values()))
         self.assertEqual(set(bar._auth_paused), {"codex"})
-        self.assertEqual(set(bar._network_retries), {"kimi"})
+        self.assertEqual(set(bar._network_retries), {"kimi", "agy"})
         self.assertEqual(set(bar._server_cooldown), {"zcode"})
         for reader in readers.values():
             reader.side_effect = None
-        for width, now, expected in ((317, 106, ["kimi"]), (181, 109, ["codex"]), (201, 221, ["zcode"])):
+        for width, now, expected in ((317, 106, ["kimi"]), (181, 109, ["codex"]),
+                                     (241, 160, ["agy"]), (201, 221, ["zcode"])):
             bar._apply_monitoring(dict(bar.cfg, meter_width=width))
             if now == 109:
                 signature.return_value = ("b",)
@@ -157,7 +162,7 @@ class WidthTests(unittest.TestCase):
             bar.render()
             self.assertEqual(bar.width, width)
         self.assertTrue(all(not getattr(bar, error) for _, error in app._ACCOUNT_FIELDS.values()))
-        self.assertEqual([r.call_count for r in readers.values()], [2, 2, 2])
+        self.assertEqual([r.call_count for r in readers.values()], [2, 2, 2, 2])
         self.assertFalse(store.mock_calls)
         self.assertFalse(app.subprocess.mock_calls)
 

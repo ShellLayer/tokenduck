@@ -3,6 +3,7 @@
 import ctypes
 from ctypes import wintypes as W
 import json
+import os
 from pathlib import Path
 import sys
 import time
@@ -15,16 +16,36 @@ from taskbar_probe import TaskbarProbe
 
 def main():
     ctypes.windll.shcore.SetProcessDpiAwareness(2)
-    bar = app.TokenDuck(dict(app.DEFAULT_CONFIG, data_font_size=7, offset_x=1), hidden=True)
+    bar = app.TokenDuck(dict(app.DEFAULT_CONFIG, enabled_providers=list(app.PROVIDERS),
+                             data_font_size=7, offset_x=1), hidden=True)
     canvas, u = bar.canvas, bar.canvas.u
     u.GetForegroundWindow.restype = W.HWND
     initial_foreground = u.GetForegroundWindow()
+    foreground_changes = []
+    hook_type = ctypes.WINFUNCTYPE(None, W.HANDLE, W.DWORD, W.HWND, W.LONG, W.LONG, W.DWORD, W.DWORD)
+
+    def owner(hwnd):
+        pid = W.DWORD()
+        if hwnd:
+            u.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        return pid.value
+
+    @hook_type
+    def activated(_hook, _event, hwnd, _obj, _child, _thread, _stamp):
+        foreground_changes.append(owner(hwnd))
+
+    u.SetWinEventHook.argtypes = [W.DWORD, W.DWORD, W.HMODULE, hook_type, W.DWORD, W.DWORD, W.DWORD]
+    u.SetWinEventHook.restype = W.HANDLE
+    u.UnhookWinEvent.argtypes = [W.HANDLE]
+    hook = u.SetWinEventHook(3, 3, None, activated, 0, 0, 0)  # EVENT_SYSTEM_FOREGROUND
+    assert hook
     probe = TaskbarProbe(interval=.25)
     bar._taskbar_probe = probe
     errors = []
     bar.root.report_callback_exception = lambda kind, value, tb: errors.append(kind.__name__)
     try:
         bar.kimi_data = {"windows": [{"tag": "5h", "used_percent": 19}, {"tag": "w", "used_percent": 45}]}
+        bar.agy_data = {"windows": [{"tag": "5h", "used_percent": 17}, {"tag": "w", "used_percent": 42}]}
         bar.cfg["meter_width"] = max(240, bar.min_width + 55)
         bar.render()
         host, rect = app.taskbar_bounds(u)
@@ -84,12 +105,18 @@ def main():
                 scan(7, full+44)
                 assert canvas._parked
                 assert scan(8, full+44) == wide and not canvas._parked
-        assert initial_foreground == u.GetForegroundWindow()
+        bar.root.update()
+        final_foreground = u.GetForegroundWindow()
+        assert os.getpid() not in foreground_changes and owner(final_foreground) != os.getpid()
+        assert initial_foreground == final_foreground, ("foreground changed externally", owner(initial_foreground),
+                                                        owner(final_foreground), foreground_changes)
         assert not errors, errors
         print(json.dumps({"measured_scans": revision, "measurement_available": bool(spans),
                           "narrow_and_restore": True, "fixed_handles": True, "unchanged_ticks": 40,
-                          "full_taskbar_hit_area_released": True, "foreground_preserved": True}))
+                          "full_taskbar_hit_area_released": True, "foreground_preserved": True,
+                          "foreground_changes": len(foreground_changes)}))
     finally:
+        u.UnhookWinEvent(hook)
         probe.close()
         bar.quit()
 

@@ -9,14 +9,14 @@ import threading
 import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from tokenduck import DEFAULT_CONFIG, TokenDuck
+from tokenduck import DEFAULT_CONFIG, PROVIDERS, TokenDuck
 
 
 def main():
     Path("build").mkdir(exist_ok=True)
     fault = open("build/native-stress-fault.log", "a", encoding="utf-8")
     faulthandler.enable(file=fault, all_threads=True)
-    bar = TokenDuck(dict(DEFAULT_CONFIG), hidden=True)
+    bar = TokenDuck(dict(DEFAULT_CONFIG, enabled_providers=list(PROVIDERS)), hidden=True)
     errors = []
     bar.root.report_callback_exception = lambda kind, value, trace: errors.append((kind.__name__, str(value)))
     done = threading.Event()
@@ -29,6 +29,10 @@ def main():
         bar.data = {"rate_limit": {"primary_window": {"used_percent": index % 100, "limit_window_seconds": 18000}}}
         bar.kimi_data = {"windows": [{"tag": "5h", "used_percent": (index+20) % 100}]}
         bar.zcode_data = {"windows": [{"tag": "5h", "used_percent": (index+40) % 100}]}
+        bar.agy_data = {"windows": [{"tag": "5h", "used_percent": (index+60) % 100,
+                                     "reset_at": time.time()+1234},
+                                    {"tag": "w", "used_percent": index % 100, "reset_at": time.time()+432000}]}
+        bar.agy_error = "temporary" if index % 3 == 0 else None
         if index % 80 == 0:
             bar.show_display_settings(hidden=True)
             before = bar.canvas.screen_rect()

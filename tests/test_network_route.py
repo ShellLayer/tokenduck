@@ -116,7 +116,7 @@ class ReconnectTests(unittest.TestCase):
         with patch.object(app, "fetch_usage", side_effect=app.QuotaAuthError("auth")), \
              patch.object(app, "fetch_kimi_quota", side_effect=app.QuotaRateLimitError("rate")), \
              patch.object(app, "fetch_zcode_quota", side_effect=app.TemporaryQuotaError("offline")):
-            for provider in app._ACCOUNT_FIELDS:
+            for provider in app.DEFAULT_PROVIDERS:
                 self.bar._fetch_provider(provider)
         self.bar._recover_network(0, changed=True)
         self.bar._schedule_refresh.assert_called_once_with(["zcode"])
@@ -130,4 +130,4 @@ class ReconnectTests(unittest.TestCase):
              patch.object(app.time, "monotonic", side_effect=[0, 3, 6, 9]):
             self.bar.poll_loop()
         self.assertEqual(self.bar._schedule_refresh.call_count, 2)
-        self.bar._schedule_refresh.assert_called_with(list(app._ACCOUNT_FIELDS))
+        self.bar._schedule_refresh.assert_called_with(list(app.DEFAULT_PROVIDERS))

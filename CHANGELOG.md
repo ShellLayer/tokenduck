@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.10.0 — 2026-12-30
+
+- Add optional Antigravity support through the Google-signed Windows CLI and its documented `agy usage --json` command. The taskbar shows Gemini limits, with additional Claude/GPT limits in the right-click menu when available.
+- Fit one to four providers into a single column. The fourth row uses the existing three-row width, including single-window rows and dual countdowns. Existing selections and custom colors are preserved.
+- Keep AGY readings in memory, with independent polling, timeout and retry handling. TokenDuck never imports Google credentials or triggers a Google sign-in.
+
 ## 0.9.0 — 2026-12-29
 
 - Use Windows UI Automation to find gaps between taskbar buttons. The meter moves or narrows when crowded and gives up its click area when no gap remains. It returns automatically as space opens up.

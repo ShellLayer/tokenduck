@@ -139,6 +139,7 @@ def main():
             patch.object(app, "fetch_usage") as read_codex, \
             patch.object(app, "fetch_kimi_quota") as read_kimi, \
             patch.object(app, "fetch_zcode_quota") as read_glm, \
+            patch.object(app.antigravity, "fetch_antigravity") as read_agy, \
             patch.object(app, "_urlopen", side_effect=AssertionError("Unexpected live quota request")), \
             patch.object(app, "subprocess") as processes, \
             patch.object(app, "ACCOUNT_STORE", app.CredentialStore(str(Path(directory)/"accounts.dat"))) as store:
@@ -211,12 +212,21 @@ def main():
 
         def check_monitoring():
             providers = bar._settings_providers
+            assert not providers["agy"].instate(["selected"])
+            preview = bar._settings_preview
+            original_width = preview.width
+            providers["agy"].invoke()
+            assert app.enabled_providers(preview.cfg) == app.PROVIDERS
+            assert preview.width == original_width
+            assert all(preview.canvas.itemcget(item, "state") == "normal" for item in preview.seg_timers[3])
+            assert len(bar._settings_palette.swatches) == 4
+            providers["agy"].invoke()
             providers["kimi"].invoke()
             providers["codex"].invoke()
             assert providers["zcode"].instate(["disabled"])
             preview = bar._settings_preview
             assert app.enabled_providers(preview.cfg) == ("zcode",)
-            assert app.enabled_providers(bar.cfg) == app.PROVIDERS
+            assert app.enabled_providers(bar.cfg) == app.DEFAULT_PROVIDERS
             assert preview.canvas.itemcget(preview.row_items[0][0], "state") == "hidden"
             providers["kimi"].invoke()
             providers["zcode"].invoke()
@@ -246,7 +256,7 @@ def main():
             field = bar._settings_fields["data_font_size"]
             field.set("14" if mode == "used" else "7")
             assert preview.cfg["data_font_size"] == int(field.get())
-            assert all(preview.canvas.coords(row[0][0])[2] > 0 for row in preview.bars)
+            assert all(preview.canvas.coords(row[0][0])[2] > 0 for row in preview.bars[:3])
             bar._settings_fields["offset_x"].set("12" if mode == "used" else "4")
             assert preview.cfg["offset_x"] in (12, 4)
             assert preview.canvas.winfo_ismapped()
@@ -315,7 +325,12 @@ def main():
             bar.show_display_settings(hidden=True)
             bar._settings_providers["zcode"].invoke()
             bar._settings_save_button.invoke()
+            assert app.enabled_providers(app.load_config()) == app.DEFAULT_PROVIDERS
+            bar.show_display_settings(hidden=True)
+            bar._settings_providers["agy"].invoke()
+            bar._settings_save_button.invoke()
             assert app.enabled_providers(app.load_config()) == app.PROVIDERS
+            assert bar.canvas.itemcget(bar.row_items[3][0], "state") == "normal"
             assert app._network_route == ("auto", "")
             assert app.load_config()["network_mode"] == "auto"
             bar.root.after(300, open_accounts)
@@ -337,6 +352,15 @@ def main():
             bar.root.after(1200, bar.root.quit)
 
         def check_account():
+            read_agy.assert_not_called()
+            read_agy.return_value = {"windows": [
+                {"tag": "5h", "used_percent": 31, "reset_at": time.time()+3600},
+                {"tag": "w", "used_percent": 52, "reset_at": time.time()+86400}]}
+            agy_button, agy_methods = bar._account_buttons["agy"]
+            assert agy_button.instate(["!disabled"])
+            assert agy_methods.nametowidget(str(agy_methods["menu"])).index("end") == 1
+            agy_button.invoke()
+            assert agy_button.instate(["disabled"])
             button = bar._account_buttons["codex"][0]
             button.invoke()
             assert button.instate(["disabled"]) and bar._account_badges["codex"].get() == "进行中"
@@ -349,6 +373,9 @@ def main():
             bar._account_buttons["codex"][0].invoke()
 
         def check_result():
+            read_agy.assert_called_once_with()
+            assert bar._account_badges["agy"].get() == "已连接"
+            assert "agy" not in app.load_usage_cache()
             assert read_codex.call_count == 2
             read_kimi.assert_not_called()
             read_glm.assert_not_called()
@@ -384,6 +411,8 @@ def main():
                               "keyboard_connection_menu_stable": True, "glm_explicit_destination": True,
                               "palette_preview_save_cancel_and_native_bar": True,
                               "provider_selection_and_refresh_options_persist": True,
+                              "fourth_row_preview_same_width": True,
+                              "official_cli_simulation_independent": True,
                               "width_slider_entry_save_cancel_and_auto": True,
                               "single_provider_busy_to_verified_in_open_dialog": True,
                               "key_failure_retry_and_reopen_during_verification": True,

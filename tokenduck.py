@@ -10,7 +10,8 @@
 纯标准库实现（tkinter + ctypes + urllib），零第三方依赖。
 本工具的凭证由 Windows 当前用户加密；新安装存放在 %APPDATA%/tokenduck/，
 已有用户原地复用旧目录。卸载和数据清理见 docs/USAGE.md。
-调试：python tokenduck.py --once 单次拉取三家数据并打印。
+Antigravity：仅在启用时调用 Google 签名的 agy usage --json。
+调试：python tokenduck.py --once 单次拉取已启用平台数据并打印。
 """
 
 import base64
@@ -41,6 +42,7 @@ from datetime import datetime, timedelta, timezone
 from decimal import Decimal, ROUND_HALF_UP
 
 from secure_store import CredentialStore, CredentialStoreError, protect_bytes, unprotect_bytes
+import antigravity
 from subscription_menu import (countdown_parts, format_percent, make_passive_window, native_menu_active,
                                reset_caption, subscription_menu_rows)
 from native_taskbar import TaskbarCanvas, request_open_settings, taskbar_bounds, tray_left, windows_api
@@ -53,7 +55,7 @@ from quota_errors import (ISSUE_LABELS, QuotaAuthError, QuotaRateLimitError, Tem
 from quota_colors import (PalettePicker, SCHEMES, blend as _blend, contrast_text_color as _contrast_text_color,
                           quota_palette as _quota_palette, valid_custom)
 
-APP_VERSION = "0.9.0"
+APP_VERSION = "0.10.0"
 RESOURCE_DIR = os.path.dirname(os.path.abspath(__file__))
 APP_DIR = os.path.dirname(sys.executable) if getattr(sys, "frozen", False) else RESOURCE_DIR
 # 敏感数据（登录令牌）统一放 %APPDATA%，避免桌面目录被 OneDrive 等网盘同步上云
@@ -79,19 +81,20 @@ USAGE_URL = "https://chatgpt.com/backend-api/wham/usage"
 CODEX_BILLING_URL = "https://chatgpt.com/#settings/Billing"
 CODEX_BILLING_ACTION = "订阅到期：查看 ChatGPT 账单…"
 
-PROVIDERS = ("codex", "kimi", "zcode")
+DEFAULT_PROVIDERS = ("codex", "kimi", "zcode")
+PROVIDERS = (*DEFAULT_PROVIDERS, "agy")
 
 
 def enabled_providers(cfg):
     """Keep the display order and palette stable, including after an upgrade."""
     selected = cfg.get("enabled_providers")
     if not isinstance(selected, (list, tuple)):
-        return PROVIDERS
-    return tuple(p for p in PROVIDERS if p in selected) or PROVIDERS
+        return DEFAULT_PROVIDERS
+    return tuple(p for p in PROVIDERS if p in selected) or DEFAULT_PROVIDERS
 
 
 DEFAULT_CONFIG = {
-    "enabled_providers": list(PROVIDERS),
+    "enabled_providers": list(DEFAULT_PROVIDERS),
     "smart_refresh": False,
     "notify_recovery": False,
     "network_mode": "auto",
@@ -99,7 +102,7 @@ DEFAULT_CONFIG = {
     "interval_minutes": 5,   # 自动刷新间隔
     "offset_x": 8,           # 与托盘图标区间的像素间距
     "meter_width": 0,       # 0 为自动，否则为额度区域的目标像素宽度
-    "font_size": 9,          # 上限；任务栏放不下三行时会自动缩小
+    "font_size": 9,          # 上限；按任务栏高度自动缩小
     "data_font_size": 8,     # 常驻额度文字大小，按任务栏高度自动缩小
     "quota_display": "remaining",  # remaining=剩余，used=已用；统一百分比和进度条口径
     "palette": "classic",
@@ -1865,7 +1868,7 @@ def _display_windows(provider, data):
 
 
 _ACCOUNT_FIELDS = {"codex": ("data", "error"), "kimi": ("kimi_data", "kimi_error"),
-                   "zcode": ("zcode_data", "zcode_error")}
+                   "zcode": ("zcode_data", "zcode_error"), "agy": ("agy_data", "agy_error")}
 
 
 def _quota_fields(data, numbers=(), labels=(), flags=()):
@@ -1897,6 +1900,8 @@ def _quota_fields(data, numbers=(), labels=(), flags=()):
 
 def _credential_signature(provider):
     """Watch local file metadata only; no account identifiers or secrets are persisted."""
+    if provider == "agy":
+        return ()  # The CLI owns the session. Never inspect Google credential files.
     if provider == "codex":
         paths = (AUTH_PATH,)
     elif provider == "zcode":
@@ -1974,6 +1979,19 @@ def _codex_extra_notes(data, mode, now):
 
 def _public_quota(provider, data):
     """Validate at both ingress points so one malformed provider cannot break other rows."""
+    if provider == "agy":
+        if not isinstance(data, dict) or not data.get("windows"):
+            raise ValueError("missing Antigravity windows")
+        result = {}
+        for key in ("windows", "other_windows"):
+            values = data.get(key, [])
+            if not isinstance(values, list):
+                raise ValueError("invalid Antigravity group")
+            result[key] = [_quota_fields(w, ("used_percent", "reset_at"), ("tag",)) for w in values]
+            if any(w.get("tag") not in ("5h", "w") or w.get("used_percent") is None
+                   or not 0 <= w["used_percent"] <= 100 for w in result[key]):
+                raise ValueError("invalid Antigravity reading")
+        return result
     if provider == "codex":
         clean = _quota_fields(data, ("subscription_until",), ("plan_type",))
         extras = _codex_extra_limits(data)
@@ -2103,7 +2121,8 @@ def _public_cache_entries(entries):
     safe = {}
     if not isinstance(entries, dict):
         return safe
-    for name in _ACCOUNT_FIELDS:
+    # CLI usage has no reliable account identity. Never persist or reuse it across restarts.
+    for name in DEFAULT_PROVIDERS:
         entry = entries.get(name)
         if not isinstance(entry, dict):
             continue
@@ -2148,17 +2167,20 @@ def save_usage_cache(entries, *, required=False, proofs=None):
             pass
 
 
-_ACCOUNT_TITLES = {"codex": "Codex", "kimi": "Kimi", "zcode": "GLM / ZCode"}
+_ACCOUNT_TITLES = {"codex": "Codex", "kimi": "Kimi", "zcode": "GLM / ZCode", "agy": "Antigravity"}
 _LOGIN_HINTS = {
     "codex": "已有 ChatGPT 登录可直接验证。首次登录可选“连接方式 → 官方登录”。",
     "kimi": "登录 Kimi 桌面端后，可选“连接方式 → 连接 / 切换”。",
     "zcode": "先在 ZCode 登录套餐账号，再点击“验证连接”，也可使用套餐 key。",
+    "agy": "请先在官方 Antigravity CLI 登录 Google 订阅账号，再点击“验证连接”。",
 }
 
 
 def _subscription_plan(provider, data):
     if not isinstance(data, dict):
         return ""
+    if provider == "agy":
+        return "Gemini" if data.get("windows") else ""
     plan = (data.get("plan_type") if provider == "codex" else data.get("level")
             if provider == "kimi" else data.get("plan_name") or data.get("level"))
     if not isinstance(plan, (str, int)) or isinstance(plan, bool) or not plan:
@@ -2205,7 +2227,7 @@ class QuotaMeter:
             self.chip = None
         # Each row has a provider label, an empty-state placeholder and a stale-reading hint.
         self.row_items = []
-        for _ in range(3):
+        for _ in PROVIDERS:
             label = self.canvas.create_text(5, 0, anchor="w",
                                             fill=self.muted_color,
                                             font=self.font_top, text="")
@@ -2230,7 +2252,7 @@ class QuotaMeter:
         self.font_seg = tkfont.Font(family="Microsoft YaHei UI", size=self.cfg.get("data_font_size", 8),
                                     weight="bold")
         self.font_cd = tkfont.Font(family="Microsoft YaHei UI", size=self.cfg.get("data_font_size", 8))
-        for _ in range(3):
+        for _ in PROVIDERS:
             pct = [self.canvas.create_text(0, 0, anchor="w",
                                            fill=self.fg, font=self.font_seg,
                                            text="", state="hidden")
@@ -2252,7 +2274,7 @@ class QuotaMeter:
         return _quota_palette(getattr(self, "bg", "#1c1c1c"), cfg.get("palette", "classic"), cfg.get("custom_colors", ()))
 
     def bar_rows(self):
-        """返回 [(label, main, reached, err, rem, reset_at), ...] 三行。
+        """返回每个平台的 (label, main, reached, err, rem, reset_at)。
         布局：标签 | 进度条 | main（各窗口余量带标签，与分段左右对应）| 倒计时。
         main 形如 "5h99 w76"：左段=5h窗口，右段=周窗口，与条分段顺序一致。
         reset_at = 最近一次重置时间（倒计时用）。"""
@@ -2308,6 +2330,10 @@ class QuotaMeter:
         zcode_reached = any(w.get("used_percent", 0) >= 100 for w in zcode_wins)
         rows.append(("zcode", zcode_main, zcode_reached,
                      self.zcode_error, zcode_rem, zcode_reset))
+        agy = _display_windows("agy", self.agy_data)
+        main, remaining, reset = fmt_row(agy)
+        rows.append(("agy", main or "--", remaining is not None and remaining <= 0,
+                     self.agy_error, remaining, reset))
         return rows
 
     def _draw_meter(self):
@@ -2321,41 +2347,48 @@ class QuotaMeter:
                                    fill=palette["critical"] if reached and not error else self.muted_color)
             self.canvas.itemconfig(main_item, text="--", fill=self.muted_color if error else self.fg)
 
-        self.seg_windows = [_taskbar_windows(name, data) if name in enabled else [] for name, data in
-                            (("codex", self.data), ("kimi", self.kimi_data), ("zcode", self.zcode_data))]
+        self.seg_windows = [_taskbar_windows(p, getattr(self, _ACCOUNT_FIELDS[p][0])) if p in enabled else []
+                            for p in PROVIDERS]
         self.seg_resets = [[_num(w.get("reset_at")) for w in wins] or [None] for wins in self.seg_windows]
         self._measure_rows()
 
-    def _measure_rows(self):
-        self._last_layout = None
+    def _measure_columns(self, top, seg, cd, rows):
         # Reserve the stale mark so that a refresh failure never shifts the columns.
-        self.label_w = max(self.font_top.measure(label) for label in ("codex*", "kimi*", "zcode*"))
-        timer_w = max(self.font_cd.measure(text) for text in ("23h59m", "31d23h", "待刷新", "月已尽", "<1m"))
+        label_w = max(top.measure(p + "*") for p in PROVIDERS)
+        timer_w = max(cd.measure(text) for text in ("23h59m", "31d23h", "待刷新", "月已尽", "<1m"))
         # Reserve fixed space for the widest percentage even when today's reading is integral.
-        widest_digit = max("0123456789", key=self.font_seg.measure)
+        widest_digit = max("0123456789", key=seg.measure)
         pair = widest_digit * 2
-        widest = max(("100%", f"{pair}.{pair}%", "<0.01%", ">99.99%"), key=self.font_seg.measure)
-        natural_slot = max(70, self.font_seg.measure(widest) + timer_w + 6)
+        widest = max(("100%", f"{pair}.{pair}%", "<0.01%", ">99.99%"), key=seg.measure)
+        natural_slot = max(70, seg.measure(widest) + timer_w + 6)
         minimum_zone = 0
-        self._value_widths = {}
+        widths = {}
         now = time.time()
-        for i, windows in enumerate(self.seg_windows):
+        for i, windows in enumerate(rows):
             for j, window in enumerate(windows):
-                value_w = self.font_seg.measure(_taskbar_prefix(windows, window) + widest)
-                self._value_widths[i, j] = value_w
+                value_w = seg.measure(_taskbar_prefix(windows, window) + widest)
+                widths[i, j] = value_w
                 # Both Tk and the native text bounds include a one-pixel side bearing.
                 minimum_zone = max(minimum_zone, value_w + 1 if len(windows) == 1 else 2 * (value_w + 1) + 3)
                 # Unusual long reset periods still have to fit when the displayed hour changes.
                 stamp = _num(window.get("reset_at"))
                 days = int((stamp - now) / 86400) if stamp is not None and stamp > now else 0
-                time_w = max(timer_w, self.font_cd.measure(f"{days}d23h")) if days >= 100 else timer_w
+                time_w = max(timer_w, cd.measure(f"{days}d23h")) if days >= 100 else timer_w
                 needed = value_w + time_w + 6
                 if len(windows) == 1:
                     needed = math.ceil((needed - 3) / 2)
                 natural_slot = max(natural_slot, needed)
-        fixed = 5 + self.label_w + 4 + 3
-        self.auto_width = fixed + 2 * natural_slot + 3
-        self.min_width = max(120, fixed + minimum_zone)
+        fixed = 5 + label_w + 4 + 3
+        return fixed + 2 * natural_slot + 3, max(120, fixed + minimum_zone), label_w, widths
+
+    def _measure_rows(self):
+        self._last_layout = None
+        self.auto_width, self.min_width, self.label_w, self._value_widths = self._measure_columns(
+            self.font_top, self.font_seg, self.font_cd, self.seg_windows)
+        if len(enabled_providers(self.cfg)) == 4 and getattr(self, "_reference_fonts", None):
+            # Preserve exactly the three-provider width when the fourth row is added.
+            reference = self._measure_columns(*self._reference_fonts, self.seg_windows[:3])
+            self.auto_width = max(self.min_width, reference[0])
         self.max_width = max(self.min_width, min(2048, round(460 * getattr(self, "_meter_scale", 1))))
         target = _meter_width(self.cfg.get("meter_width"))
         self._preferred_width = max(self.min_width, min(target, self.max_width)) if target else self.auto_width
@@ -2380,10 +2413,15 @@ class QuotaMeter:
         if key == self._font_layout_key:
             return False
         self._meter_scale = round(key[-1] * 72 / 96, 2)
-        row_h = self.tb_h / count
+        # Keep cached Tk font measurements in sync even when point sizes did not change.
+        if self._font_layout_key and self._font_layout_key[-1] != key[-1]:
+            for font in (self.font, self.font_top, self.font_seg, self.font_cd):
+                font.configure(size=font.cget("size"))
+        row_h = self.tb_h / min(count, 3)
         for size in range(int(self.cfg["font_size"]), 5, -1):
             if self.font.cget("size") != size:
                 self.font.configure(size=size)
+            if self.font_top.cget("size") != max(6, size - 1):
                 self.font_top.configure(size=max(6, size - 1))
             if self.font.metrics("linespace") <= row_h:
                 break
@@ -2395,6 +2433,17 @@ class QuotaMeter:
             line_height = max(self.font_seg.metrics("linespace"), self.font_cd.metrics("linespace"))
             if self._bar_height(row_h, line_height) == 2:
                 break
+        if count == 4:
+            # The line box includes padding. Leave room for one independent progress
+            # stroke per row, including on displays with non-integral scaling.
+            fonts = (self.font_top, self.font_seg, self.font_cd)
+            if not hasattr(self, "_reference_fonts"):
+                self._reference_fonts = tuple(f.copy() for f in fonts)
+            for ref, font in zip(self._reference_fonts, fonts):
+                ref.configure(size=font.cget("size"))
+            for font in (*fonts, self.font):
+                while font.cget("size") > 6 and font.metrics("linespace") > self.tb_h // 4 + 2:
+                    font.configure(size=font.cget("size") - 1)
         self._font_layout_key = key
         return True
 
@@ -2424,12 +2473,12 @@ class QuotaMeter:
             self.canvas.itemconfig(self.chip, state="hidden" if self._bars_only else "normal")
         row_h = tb_h / len(enabled)
         linespace = max(self.font_seg.metrics("linespace"), self.font_cd.metrics("linespace"))
-        bar_h = self._bar_height(row_h, linespace)
+        bar_h = 1 if len(enabled) == 4 and row_h <= 16 else self._bar_height(row_h, linespace)
         zone_x = 0 if self._bars_only else 5 + self.label_w + 4
         mode = self.quota_display()
         palette = self._provider_palette()
-        for i, (provider, error) in enumerate((("codex", self.error), ("kimi", self.kimi_error),
-                                               ("zcode", self.zcode_error))):
+        for i, provider in enumerate(PROVIDERS):
+            error = getattr(self, _ACCOUNT_FIELDS[provider][1])
             windows = self.seg_windows[i]
             label_item, main_item, stale_item = self.row_items[i]
             if provider not in enabled:
@@ -2518,7 +2567,7 @@ class QuotaMeter:
 def _preview_quota(provider, data, now):
     """Use only the period labels of the current layout. All readings and clocks are examples."""
     examples = {"codex": (("w",), (18, 34)), "kimi": (("5h", "月"), (4.25, 14.5)),
-                "zcode": (("5h", "w"), (21, 37))}
+                "zcode": (("5h", "w"), (21, 37)), "agy": (("5h", "w"), (32, 13.5))}
     fallback, readings = examples[provider]
     tags = [window["tag"] for window in _taskbar_windows(provider, data)] or fallback
     windows = []
@@ -2554,6 +2603,8 @@ class MeterPreview(QuotaMeter):
         self.data = _preview_quota("codex", app.data, now)
         self.kimi_data = _preview_quota("kimi", app.kimi_data, now)
         self.zcode_data = _preview_quota("zcode", app.zcode_data, now)
+        self.agy_data = _preview_quota("agy", app.agy_data, now)
+        self.agy_error = None
         self.tray = tk.Label(self.strip, text="12:00", bg=self.bg, fg=self.fg, padx=8)
         self.tray.place(relx=1, rely=0.5, anchor="e")
         self.strip.bind("<Configure>", self._position)
@@ -2692,9 +2743,11 @@ class TokenDuck(QuotaMeter):
         """No account reads or untrusted cached values on the UI thread."""
         self.data = self.kimi_data = self.zcode_data = None
         self.error = self.kimi_error = self.zcode_error = None
+        self.agy_data = self.agy_error = None
         self.last_success, self.last_issues = {}, {}
-        self._had_usage = any("data" in records.get(p, {}) for p in enabled_providers(self.cfg))
-        self._pending_cache = {p: records[p] for p in enabled_providers(self.cfg)
+        active = enabled_providers(self.cfg)
+        self._had_usage = "agy" in active or any("data" in records.get(p, {}) for p in active)
+        self._pending_cache = {p: records[p] for p in active if p != "agy"
                                if records.get(p, {}).get("owner_proof")}
 
     def _restore_cached_quota(self, provider):
@@ -2744,10 +2797,15 @@ class TokenDuck(QuotaMeter):
             self._network_retries.pop(provider, None)
             self._server_cooldown.pop(provider, None)
             self._auth_paused.pop(provider, None)
-            if new_connection or provider not in self._reset_watches:
-                self._reset_watches[provider] = ResetWatch()
-            next_reset = self._reset_watches[provider].observe(
-                ((tag, stamp) for tag, stamp in resets if stamp and stamp > 0), now)
+            if provider == "agy":
+                # One check when a known window resets. Do not rapidly relaunch the CLI.
+                self._clear_reset_checks(provider)
+                next_reset = min((t for _, t in resets if t and t > now), default=None)
+            else:
+                if new_connection or provider not in self._reset_watches:
+                    self._reset_watches[provider] = ResetWatch()
+                next_reset = self._reset_watches[provider].observe(
+                    ((tag, stamp) for tag, stamp in resets if stamp and stamp > 0), now)
             if next_reset is not None:
                 self._reset_checks[provider] = next_reset
             else:
@@ -2757,7 +2815,10 @@ class TokenDuck(QuotaMeter):
         self._reading_accepted(provider, data, new_connection=new_connection)
 
     def _fetch_provider(self, provider):
-        fetch = {"codex": fetch_usage, "kimi": fetch_kimi_quota, "zcode": fetch_zcode_quota}[provider]
+        fetch = {"codex": fetch_usage, "kimi": fetch_kimi_quota, "zcode": fetch_zcode_quota,
+                 "agy": antigravity.fetch_antigravity}[provider]
+        if provider not in enabled_providers(self.cfg):
+            return
         # A late 401 belongs to the login that started the request. An official
         # client may already have replaced its files while the response travelled.
         signature = _credential_signature(provider)
@@ -2778,7 +2839,8 @@ class TokenDuck(QuotaMeter):
             with self._state_lock:
                 old_owner = self._cache_owners.get(provider)
                 old_data = getattr(self, _ACCOUNT_FIELDS[provider][0])
-            if isinstance(exc, _CodexAccountChanged) or (
+            clear_cli = provider == "agy" and not isinstance(exc, (TemporaryQuotaError, QuotaRateLimitError))
+            if clear_cli or isinstance(exc, _CodexAccountChanged) or (
                     old_owner is not None and old_owner != _current_owner(provider, old_data)):
                 self._forget_quota(provider)
             message = str(exc) if isinstance(exc, RuntimeError) else "读取失败，请稍后重试（%s）" % type(exc).__name__
@@ -2810,7 +2872,8 @@ class TokenDuck(QuotaMeter):
                     self._network_retries.pop(provider, None)
                 elif kind == "temporary":
                     previous = self._network_retries.get(provider, (0, 0))[1]
-                    delay = min(60, max(5, previous * 2))
+                    first, ceiling = (60, antigravity.INTERVAL_SECONDS) if provider == "agy" else (5, 60)
+                    delay = min(ceiling, max(first, previous * 2))
                     self._network_retries[provider] = (time.monotonic() + delay, delay)
                 else:
                     self._network_retries.pop(provider, None)
@@ -2849,7 +2912,8 @@ class TokenDuck(QuotaMeter):
                         continue
                     previous_issue = self.last_issues.get(provider)
                 if provider in self._refresh_workers:
-                    self._refresh_pending.add(provider)
+                    if provider != "agy":
+                        self._refresh_pending.add(provider)
                     continue
                 worker = threading.Thread(target=self._refresh_worker, args=(provider, previous_issue), daemon=True)
                 worker.start()
@@ -2911,7 +2975,7 @@ class TokenDuck(QuotaMeter):
         self.refresh_now()
 
     def _reading_accepted(self, provider, data, *, new_connection=False):
-        if not self.cfg.get("notify_recovery"):
+        if provider == "agy" or not self.cfg.get("notify_recovery"):
             return
         remaining, tags = _primary_allowance(provider, data, time.time())
         identity = (_credential_signature(provider), tags, _subscription_plan(provider, data))
@@ -2970,7 +3034,7 @@ class TokenDuck(QuotaMeter):
             with self._state_lock:
                 entries = {p: {"data": getattr(self, fields[0]), "saved_at": self.last_success.get(p),
                                "last_issue": self.last_issues.get(p)}
-                           for p, fields in _ACCOUNT_FIELDS.items() if p != exclude}
+                           for p, fields in _ACCOUNT_FIELDS.items() if p != exclude and p != "agy"}
                 proofs = dict(self._cache_proofs)
                 # A fast provider may finish before other workers verify the startup records.
                 for provider, pending in self._pending_cache.items():
@@ -3054,6 +3118,8 @@ class TokenDuck(QuotaMeter):
 
     def _poll_seconds(self, provider, now):
         minutes = max(1, self.cfg["interval_minutes"])
+        if provider == "agy":
+            return max(antigravity.INTERVAL_SECONDS, minutes * 60)
         if not self.cfg.get("smart_refresh"):
             return minutes * 60
         data, error = _ACCOUNT_FIELDS[provider]
@@ -3109,7 +3175,8 @@ class TokenDuck(QuotaMeter):
         for (provider, title, data, error), color in zip((
                 ("codex", "Codex", self.data, self.error),
                 ("kimi", "Kimi", self.kimi_data, self.kimi_error),
-                ("zcode", "ZCode", self.zcode_data, self.zcode_error)), colors):
+                ("zcode", "ZCode", self.zcode_data, self.zcode_error),
+                ("agy", "Antigravity", getattr(self, "agy_data", None), getattr(self, "agy_error", None))), colors):
             if provider not in enabled_providers(getattr(self, "cfg", {})):
                 continue
             data = data or {}
@@ -3165,7 +3232,14 @@ class TokenDuck(QuotaMeter):
                 notes.append("订阅月额度已用尽 · 加油包另计")
             compact = getattr(self, "width", 0) < getattr(self, "auto_width", 0)
             squeezed = getattr(self, "width", 0) < getattr(self, "min_width", 0)
-            if squeezed and provider != "zcode":
+            if provider == "agy":
+                for group, group_windows in (("Gemini", windows), ("Claude / GPT", data.get("other_windows", ()))):
+                    for win in group_windows:
+                        period = "5 小时" if win["tag"] == "5h" else "每周"
+                        percent = format_percent(quota_percent(win["used_percent"], mode))
+                        clock = quota_timing(provider, win, mode, bool(error), now)[0]
+                        notes.append(" · ".join(filter(None, (group, period, kind + " " + percent, clock))))
+            elif squeezed and provider != "zcode":
                 notes.extend(f'{row["label"]} · {kind} {format_percent(row["display_percent"])} · {row["reset"]}'
                              for row in rows if row["tag"] != "月")
             elif compact or (provider == "kimi" and not error and len(windows) > 2 and kimi_month_exhausted(data, now)):
@@ -3430,6 +3504,11 @@ class TokenDuck(QuotaMeter):
             if provider == "codex":
                 menu.add_command(label="查看 ChatGPT 账单…", command=self.open_codex_billing)
                 menu.add_command(label="官方登录…", command=self.connect_codex)
+            elif provider == "agy":
+                menu.add_command(label="官方 CLI 安装与登录指南…",
+                                 command=lambda: self._open_login_link("agy", antigravity.CLI_GUIDE))
+                menu.add_command(label="官方额度查询说明…",
+                                 command=lambda: self._open_login_link("agy", antigravity.USAGE_GUIDE))
             else:
                 if provider == "kimi":
                     menu.add_command(label="连接 / 切换", command=lambda: self.rebind_kimi(allow_browser.get()))
@@ -3473,7 +3552,7 @@ class TokenDuck(QuotaMeter):
         window = self._account_window
         if window is None or not window.winfo_exists():
             return
-        if enabled_providers(self.cfg) == ("codex",):
+        if not {"kimi", "zcode"}.intersection(enabled_providers(self.cfg)):
             self._account_sources = {}
             self._source_ticket = None
             return
@@ -3509,7 +3588,8 @@ class TokenDuck(QuotaMeter):
             error = getattr(self, error_field)
             data = getattr(self, data_field)
             stamp = self.last_success.get(provider)
-            source = "官方 Codex 登录" if provider == "codex" else self._account_sources.get(provider, "")
+            source = {"codex": "官方 Codex 登录", "agy": "官方 CLI · 常规刷新至少间隔 15 分钟"}.get(
+                provider, self._account_sources.get(provider, ""))
             verified = datetime.fromtimestamp(stamp).strftime("最近读取 %m-%d %H:%M:%S") if stamp else ""
             plan = _subscription_plan(provider, data) if stamp else ""
             metadata = " · ".join(filter(None, (plan, source, verified)))
@@ -3522,7 +3602,7 @@ class TokenDuck(QuotaMeter):
             elif error:
                 badge = ISSUE_LABELS[issue["kind"]] if issue else "待重试"
                 detail = error
-                if provider in self._auth_paused:
+                if provider in self._auth_paused and provider != "agy":
                     detail = "等待登录更新，可手动验证。 " + detail
             elif stamp and not _display_windows(provider, data):
                 badge, detail = "暂无额度", "服务已响应，当前未提供额度窗口。"
@@ -3897,7 +3977,7 @@ class TokenDuck(QuotaMeter):
             preview.update(enabled_providers=active)
             sync_width()
 
-        for provider, title in zip(PROVIDERS, ("Codex", "Kimi", "GLM")):
+        for provider, title in zip(PROVIDERS, ("Codex", "Kimi", "GLM", "Antigravity")):
             button = ttk.Checkbutton(platforms, text=title, variable=switches[provider], command=select_providers)
             button.pack(side="left", padx=(9, 0))
             self._settings_providers[provider] = button
@@ -4103,7 +4183,7 @@ class TokenDuck(QuotaMeter):
 
     def show_about(self):
         messagebox.showinfo("关于 TokenDuck", "TokenDuck " + APP_VERSION +
-                            "\nCodex · Kimi · ZCode 订阅额度常驻显示\n\n"
+                            "\nCodex · Kimi · GLM · Antigravity 订阅额度常驻显示\n\n"
                             "本工具凭证由 Windows 当前用户加密保存在本机。\n"
                             "任务栏常驻显示额度；右键查看详情、管理和刷新。", parent=self.root)
 
@@ -4342,7 +4422,7 @@ def self_check():
             bar.root.update_idletasks()
             report["full_quota_visible"] = all(bar.canvas.itemcget(item, "text") == "100%"
                                                 for item in bar.seg_texts[1])
-            report["taskbar_labels_clean"] = [bar.canvas.itemcget(row[0], "text") for row in bar.row_items] == ["codex", "kimi", "zcode"]
+            report["taskbar_labels_clean"] = tuple(bar.canvas.itemcget(row[0], "text") for row in bar.row_items) == PROVIDERS
             report["text_does_not_overlap"] = all(
                 bar.canvas.bbox(pct)[2] + 2 <= bar.canvas.bbox(timer)[0]
                 for pct, timer in zip(bar.seg_texts[1], bar.seg_timers[1]))
@@ -4455,7 +4535,7 @@ def self_check():
             picker = bar._settings_palette
             picker.choices["coast"].invoke()
             report["palette_picker_available"] = (picker.scheme.get() == "coast" and len(picker.choices) == 5
-                                                  and len(picker.swatches) == 3)
+                                                  and len(picker.swatches) == len(PROVIDERS))
             preview = bar._settings_preview
             bar._settings_fields["data_font_size"].set("14")
             report["preview_is_independent"] = (preview.canvas is not bar.canvas and
@@ -4463,7 +4543,11 @@ def self_check():
                 preview.canvas.itemcget(preview.bars[0][0][1], "fill") == _quota_palette(bar.bg, "coast")["providers"][0]
                 and bar.cfg["palette"] == "classic" and bar.cfg["data_font_size"] != 14)
             report["large_font_keeps_progress"] = all(
-                preview.canvas.coords(row[0][0])[2] > 0 for row in preview.bars)
+                preview.canvas.coords(row[0][0])[2] > 0 for row in preview.bars[:3])
+            bar._settings_providers["agy"].invoke()
+            report["four_provider_preview"] = (enabled_providers(preview.cfg) == PROVIDERS and
+                all(preview.canvas.itemcget(i, "state") == "normal" for i in preview.seg_timers[3]))
+            bar._settings_providers["agy"].invoke()
             width = preview.min_width + 1
             bar._width_slider.set(width)
             report["adjustable_width_preview"] = (preview.width == width and bar.cfg["meter_width"] == 0
@@ -4474,7 +4558,7 @@ def self_check():
             bar._settings_providers["codex"].invoke()
             bar._settings_providers["kimi"].invoke()
             report["provider_selection_isolated"] = (
-                enabled_providers(preview.cfg) == ("zcode",) and enabled_providers(bar.cfg) == PROVIDERS
+                enabled_providers(preview.cfg) == ("zcode",) and enabled_providers(bar.cfg) == DEFAULT_PROVIDERS
                 and bar._settings_providers["zcode"].instate(["disabled"])
                 and preview.canvas.itemcget(preview.row_items[1][0], "state") == "hidden")
             report["optional_monitoring_off"] = all(
@@ -4530,11 +4614,11 @@ def main():
         return
     cfg = load_config()
     _configure_network(cfg)
-    # --once：无窗口单次拉取，打印三家数据（调试接口/凭证用）
+    # --once：无窗口单次拉取，打印已启用平台的额度。
     if "--once" in sys.argv:
         out = {}
         for name, fn in (("codex", fetch_usage), ("kimi", fetch_kimi_quota),
-                         ("zcode", fetch_zcode_quota)):
+                         ("zcode", fetch_zcode_quota), ("agy", antigravity.fetch_antigravity)):
             if name not in enabled_providers(cfg):
                 continue
             try:

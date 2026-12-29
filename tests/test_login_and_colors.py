@@ -289,6 +289,7 @@ class AccountActions(unittest.TestCase):
 class Colors(unittest.TestCase):
     def test_all_presets_reach_the_native_drawing_model_and_preserve_alerts(self):
         bar = bare_bar()
+        bar.cfg["enabled_providers"] = list(app.PROVIDERS)
         for bg in ("#1c1c1c", "#f2f2f2"):
             bar.bg = bg
             seen = set()
@@ -297,7 +298,7 @@ class Colors(unittest.TestCase):
                 palette = colors.quota_palette(bg, key)
                 with patch.object(app.ctypes, "windll", Mock(user32=User32())):
                     bar.render()
-                actual = tuple(bar.canvas.items[f"fg{i}-0"]["fill"] for i in range(3))
+                actual = tuple(bar.canvas.items[f"fg{i}-0"]["fill"] for i in range(len(app.PROVIDERS)))
                 self.assertEqual(actual, palette["providers"])
                 seen.add(actual)
                 self.assertEqual(bar._remain_color(25, 1, palette), colors.quota_palette(bg)["warning"])

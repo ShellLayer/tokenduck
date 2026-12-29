@@ -143,7 +143,7 @@ class RefreshIsolationTests(unittest.TestCase):
                 self.assertIs(self.bar.data, old)
                 self.assertEqual(self.bar.last_success["codex"], stamp)
                 self.assertEqual(self.bar.last_issues["codex"]["kind"], "read")
-                self.assertEqual(len(self.bar.bar_rows()), 3)
+                self.assertEqual(len(self.bar.bar_rows()), len(app.PROVIDERS))
                 self.assertEqual(app.load_usage_cache()["zcode"]["data"], self.sample["zcode"])
 
     def test_cache_projects_nested_fields_and_round_trips_plan_without_quota_windows(self):

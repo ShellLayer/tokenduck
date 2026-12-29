@@ -4,7 +4,7 @@
 
 [Download for Windows](https://github.com/ShellLayer/tokenduck/releases/latest) · [中文](README.md)
 
-TokenDuck keeps **Codex, Kimi, and GLM Coding Plan / ZCode** quotas and reset countdowns visible together. Choose remaining or used allowance across the taskbar and context menu. No click is needed to reveal quotas. The main widget has no separate taskbar button or Alt+Tab entry.
+TokenDuck keeps **Codex, Kimi, GLM Coding Plan / ZCode and Antigravity** quotas and reset countdowns visible together. Choose remaining or used allowance across the taskbar and context menu. No click is needed to reveal quotas. The main widget has no separate taskbar button or Alt+Tab entry.
 
 The default appearance has no separate shaded panel: only provider labels, quota text and progress bars appear over the taskbar. The quota area remains easy to right-click, including the gaps between text.
 
@@ -24,7 +24,7 @@ No installer is needed. Running the executable again opens the existing instance
 
 Right-click the taskbar widget to see subscription details, with Kimi monthly totals first, followed by plans, expiry and connection issues. The widget has no hover popup or left-click action. The same menu provides manual refresh, account, display and startup settings.
 
-In **显示与刷新设置…** (Display & refresh), choose one to three providers. All three rows are enabled by default. Disabling a provider hides its row and menu details and stops quota checks. Saved logins are retained. The gap to the system tray can be as small as zero pixels.
+In **显示与刷新设置…** (Display & refresh), choose one to four providers. Each gets one row with one full-width window or two side-by-side percentages and clocks. Antigravity is opt-in. The fourth row fits within the existing width. Disabling a provider hides its row and menu details and stops quota checks. Saved logins are retained.
 
 Two optional settings are off by default.
 
@@ -39,7 +39,7 @@ At startup, TokenDuck verifies each cached reading against the local account and
 
 The account window distinguishes temporary failures, rate limiting and connections that need authentication. After a login rejection, automatic checks pause for that provider. TokenDuck retries when it detects a change to local login files. You can also choose **验证连接** to verify manually. Use **连接方式** (connection methods) to manage sign-in and keys.
 
-The classic palette uses Codex green, Kimi blue and GLM purple, as shown above. Preview Classic, Coast, Garden or Slate in display settings, or click a provider swatch to choose your own color. Save to apply. Low remaining capacity turns orange at 25% and red at 10% in every scheme.
+The classic palette uses Codex green, Kimi blue, GLM purple and Antigravity teal. Preview Classic, Coast, Garden or Slate in display settings, or click a provider swatch to choose your own color. Save to apply. Low remaining capacity turns orange at 25% and red at 10% in every scheme.
 
 The standard two columns show 5-hour and weekly quotas. Single windows and other combinations show the reported period when available. A red percentage remains visible when a bar runs empty. Tiny readings that would round to zero show as `<0.01%`, with `>99.99%` in the opposite mode. Display settings preview the shared layout with sample readings at the current taskbar height.
 
@@ -64,6 +64,9 @@ Open **显示与刷新设置…** to choose a network mode. The default **自动
 | Codex / ChatGPT | Verify the local session, view billing in the browser, or confirm official sign-in. Signing in again can interrupt active Codex sessions. |
 | Kimi | Prefer the desktop login and attempt to create an independent session; optional browser connection or an existing Kimi Code key |
 | GLM Coding Plan / ZCode | Read local ZCode plan credentials or use an existing BigModel / Z.ai plan key |
+| Antigravity / AGY | [Install and sign in to the official CLI](https://antigravity.google/docs/cli/), then enable Antigravity in display settings. |
+
+AGY reads [`agy usage --json`](https://antigravity.google/docs/cli/commands/usage/) from the Google-signed executable in `%LOCALAPPDATA%\agy\bin`. The taskbar shows the Antigravity Gemini group. Right-click for Claude/GPT when available. Gemini Apps and API billing are separate. Normal polling is at least 15 minutes apart. CLI networking, authentication and quotas are managed by Google. TokenDuck does not import Google credentials, send prompts, persist AGY readings or send recovery notifications for this provider. After a login rejection, sign in through the CLI and choose **验证连接**.
 
 TokenDuck does not collect passwords or add a telemetry backend. Its own saved credentials are encrypted with Windows current-user DPAPI. It does not refresh the official Codex client's tokens or consume a borrowed Kimi refresh token. Browser import is disabled by default. Switching a bound Kimi account requires an explicit action and successful quota validation. See [privacy details](docs/PRIVACY.md) (Chinese).
 

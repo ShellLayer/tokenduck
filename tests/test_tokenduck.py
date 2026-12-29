@@ -237,6 +237,8 @@ def bare_bar():
         "used_percent": 0, "limit_window_seconds": 18000, "reset_at": time.time() + 3600}}}
     bar.kimi_data = app._parse_kimi_web_quota(full_quota())
     bar.zcode_data = {"windows": [{"tag": "5h", "used_percent": 50}]}
+    bar.agy_data = {"windows": [{"tag": "5h", "used_percent": 16}, {"tag": "w", "used_percent": 33}]}
+    bar.agy_error = None
     bar.error = bar.kimi_error = bar.zcode_error = None
     bar.last_success = {name: time.time() - 600 for name in ("codex", "kimi", "zcode")}
     bar.last_issues = {}
@@ -249,10 +251,11 @@ def bare_bar():
     bar.width, bar.chip = 190, None
     bar.font = bar.font_seg = bar.font_top = bar.font_cd = Font()
     bar.label_w, bar.seg_w, bar.bars_zone = 30, 70, 143
-    bar.row_items = [(f"label{i}", f"main{i}", f"timer{i}") for i in range(3)]
-    bar.bars = [[(f"bg{i}-{j}", f"fg{i}-{j}") for j in range(2)] for i in range(3)]
-    bar.seg_texts = [[f"pct{i}-{j}" for j in range(2)] for i in range(3)]
-    bar.seg_timers = [[f"cd{i}-{j}" for j in range(2)] for i in range(3)]
+    rows = range(len(app.PROVIDERS))
+    bar.row_items = [(f"label{i}", f"main{i}", f"timer{i}") for i in rows]
+    bar.bars = [[(f"bg{i}-{j}", f"fg{i}-{j}") for j in range(2)] for i in rows]
+    bar.seg_texts = [[f"pct{i}-{j}" for j in range(2)] for i in rows]
+    bar.seg_timers = [[f"cd{i}-{j}" for j in range(2)] for i in rows]
     bar.fg, bar.muted_color = "#ffffff", "#888888"
     bar._safe_lift = lambda: None
     bar._interaction_active = lambda: False
@@ -277,7 +280,7 @@ class DisplayTests(unittest.TestCase):
                         bar.render()
                     colors = [bar.canvas.items[f"fg{i}-0"]["fill"] for i in range(3)]
                     self.assertEqual(len(set(colors)), 3)
-                    self.assertEqual([row[0] for row in bar.bar_rows()], ["codex", "kimi", "zcode"])
+                    self.assertEqual(tuple(row[0] for row in bar.bar_rows()), app.PROVIDERS)
 
     def test_glm_full_state_and_weekly_countdown_both_remain_visible(self):
         for mode, expected in (("remaining", "已满"), ("used", "未用")):

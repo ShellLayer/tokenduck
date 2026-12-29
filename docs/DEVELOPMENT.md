@@ -28,6 +28,7 @@ python tokenduck.py --self-check
 | 路径 | 用途 |
 | --- | --- |
 | `tokenduck.py` | 平台适配、额度请求、解析、缓存、任务栏界面与设置 |
+| `antigravity.py` | 校验 Google 官方 CLI 并解析用量命令的 Gemini 和第三方模型组，仅读取已识别的额度字段 |
 | `subscription_menu.py` | 订阅详情菜单、重置说明与被动窗口样式 |
 | `native_taskbar.py` | 任务栏原生子窗口、GDI 双缓冲与显示事件队列 |
 | `taskbar_probe.py` | 在独立 COM 线程通过 Windows UI Automation 测量任务栏按钮区间 |

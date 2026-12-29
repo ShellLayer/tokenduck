@@ -44,9 +44,9 @@ class CacheIsolationTests(unittest.TestCase):
         bar = self.bar()
         with patch.object(app, "_read_quota_json", side_effect=[self.codex.copy(), self.kimi]), \
                 patch.object(app, "_fetch_zcode_monitor", return_value=(self.glm, "lite", "GLM Lite", None)):
-            for p in app.PROVIDERS:
+            for p in app.DEFAULT_PROVIDERS:
                 bar._check_one(p)
-        self.assertEqual(set(bar.last_success), set(app.PROVIDERS))
+        self.assertEqual(set(bar.last_success), set(app.DEFAULT_PROVIDERS))
         self.assertTrue(all(bar._cache_proofs.values()))
         return bar
 
@@ -64,7 +64,8 @@ class CacheIsolationTests(unittest.TestCase):
                 patch.object(app, "_fetch_zcode_monitor", side_effect=TimeoutError()):
             bar.fetch_once()
         self.assertEqual(bar.last_success, primed.last_success)
-        for p, (data, error) in app._ACCOUNT_FIELDS.items():
+        for p in app.DEFAULT_PROVIDERS:
+            data, error = app._ACCOUNT_FIELDS[p]
             self.assertEqual(getattr(bar, data), getattr(primed, data))
             self.assertTrue(getattr(bar, error))
         self.assertFalse(bar._availability)
@@ -79,7 +80,7 @@ class CacheIsolationTests(unittest.TestCase):
         bar = self.bar()
         bar._restore_cached_quota("codex")
         bar._save_cache()
-        self.assertEqual(set(self.bar()._pending_cache), set(app.PROVIDERS))
+        self.assertEqual(set(self.bar()._pending_cache), set(app.DEFAULT_PROVIDERS))
         self.assertEqual(set(bar.last_success), {"codex"})
 
     def test_changed_workspace_user_or_missing_user_cannot_reuse_cache(self):

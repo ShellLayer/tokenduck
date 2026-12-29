@@ -10,7 +10,7 @@ import time
 from types import SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from tokenduck import DEFAULT_CONFIG, TokenDuck
+from tokenduck import DEFAULT_CONFIG, PROVIDERS, TokenDuck
 from subscription_menu import native_menu_active
 
 
@@ -25,7 +25,7 @@ def main():
     u.EndMenu.argtypes = []
     u.EndMenu.restype = W.BOOL
     foreground = u.GetForegroundWindow()
-    bar = TokenDuck(dict(DEFAULT_CONFIG), hidden=True)
+    bar = TokenDuck(dict(DEFAULT_CONFIG, enabled_providers=list(PROVIDERS)), hidden=True)
     bar.root.title("TokenDuck popup regression")
     bar.root.attributes("-alpha", 0.0)
     bar.root.deiconify()
@@ -38,6 +38,9 @@ def main():
         {"tag": "5h", "used_percent": 0, "amount": 12000, "amount_left": 12000},
         {"tag": "w", "used_percent": 4, "amount": 60000, "amount_left": 57374}]}
     bar.error = bar.kimi_error = bar.zcode_error = None
+    bar.agy_data = {"windows": [{"tag": "5h", "used_percent": 12, "reset_at": time.time()+45},
+                                {"tag": "w", "used_percent": 47, "reset_at": time.time()+95500}],
+                    "other_windows": [{"tag": "5h", "used_percent": 0}, {"tag": "w", "used_percent": 0}]}
     bar.render()
     bar.root.after(0, bar._native_tick)
     for index in range(bar.menu.index("end")+1):

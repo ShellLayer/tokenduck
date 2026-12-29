@@ -10,7 +10,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from native_taskbar import OPEN_SETTINGS, colorref
-from tokenduck import DEFAULT_CONFIG, TokenDuck
+from tokenduck import DEFAULT_CONFIG, PROVIDERS, TokenDuck
 
 
 def main():
@@ -31,6 +31,13 @@ def main():
     try:
         bar.render()
         bar.root.update_idletasks()
+        original_width = bar.width
+        bar.cfg["enabled_providers"] = list(PROVIDERS)
+        bar.agy_data = {"windows": [{"tag": "5h", "used_percent": 23, "reset_at": time.time()+4512},
+                                    {"tag": "w", "used_percent": 22, "reset_at": time.time()+71204}]}
+        bar.render()
+        assert bar.width == original_width
+        assert all(canvas.itemcget(i, "state") == "normal" for i in bar.seg_timers[3])
         assert bar.chip is None and canvas._input_hwnd
         left, top, right, bottom = canvas.screen_rect()
         candidates = [(left+2, y) for y in (top+3, (top+bottom)//2, bottom-3)]
@@ -90,6 +97,7 @@ def main():
                 bar.anchor()
             assert not invalidate.called, "Unchanged layout caused native repaints"
         for attempt in range(10):
+            bar.agy_error = "temporary" if attempt % 2 == 0 else None
             bar.kimi_error = "temporary" if attempt % 2 == 0 else None
             bar.kimi_data["windows"][0]["used_percent"] = 1.25 if attempt % 2 == 0 else 0
             bar.render()
@@ -120,6 +128,7 @@ def main():
         Path("build").mkdir(exist_ok=True)
         canvas.save_render("build/native-meter-validation.png")
         print(json.dumps({"native_taskbar_child": True, "parent_raises_without_occlusion": len(pixels),
+                          "four_rows_with_dual_clocks": True,
                           "resizes_without_child_replacement": len(widths)*5,
                           "unchanged_ticks_without_repaint": 30,
                           "error_recovery_without_geometry_changes": 10,
